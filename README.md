@@ -19,10 +19,11 @@ Protótipo da Câmara Municipal da Póvoa de Varzim.
 | Pontos de interesse | Opcional, script pronto, camada ligada por omissão | OpenStreetMap (Overpass) |
 | Linhas de transporte público | **Real** (Metro, UNIR); **aproximada** (Mov Cávado, sem shapes.txt na fonte) | GTFS `shapes.txt` |
 | Simulação em tempo real | Simulada a partir do horário (não é GTFS-RT) | horário real do dia de referência |
+| Fluxo de trânsito (aba) | Rede **real**; velocidades **estimadas** por tipo de via e limite; carga **estrutural** (não são contagens) | ficheiro da rede viária municipal |
 
 Área de estudo: concelho da Póvoa de Varzim (7 freguesias) + Vila do Conde. A rede viária (modos "De carro" e "A pé") é a rede municipal da Póvoa de Varzim — não inclui Vila do Conde, que é outro concelho com rede própria; por isso esses dois modos não alcançam Vila do Conde, mesmo estando dentro da moldura de estudo. O transporte público (Metro, UNIR, Mov Cávado) não tem esta limitação.
 
-Tudo ficheiro estático (`data/tp/*.json`, `data/road/graph.json`) gerado pelo pipeline e servido pelo GitHub Pages — a página nunca acede a nenhuma base de dados ao vivo.
+Tudo ficheiro estático (`data/tp/*.json`, `data/road/graph.json`, `data/road/fluxo.json`) gerado pelo pipeline e servido pelo GitHub Pages — a página nunca acede a nenhuma base de dados ao vivo.
 
 ## Como usar
 
@@ -43,15 +44,33 @@ Clicar no mapa ou arrastar o marcador branco muda o ponto de partida; a pesquisa
 - **Rede viária (troços reais)** — os troços do grafo routável de carro/a pé, para conferir visualmente que as isócronas seguem a rede.
 - **Simulação em tempo real** — mostra onde cada veículo (Metro/UNIR/Cávado) devia estar, segundo o horário real do dia de referência, à hora simulada — por omissão a hora atual do dispositivo, mas ajustável: scrubber de tempo, play/pausa, acelerador (1×–1800×), botão "Agora" e rasto do movimento de cada veículo — ligado por omissão, fica visível e acumula-se mesmo depois de a viagem terminar, para se ler o fluxo da rede ao longo do dia (não é só a "cauda" dos últimos pontos de uma viagem ativa). Ícones distinguem autocarro de metro. **Não são posições reais** (não há integração GTFS tempo-real nesta versão) — é uma simulação a partir do horário estático, e entre duas paragens a posição é interpolada em linha reta pelo tempo decorrido, não pela curva exata da via.
 
+## Aba "Fluxo de Trânsito"
+
+Segunda aba do painel (botão **Fluxo de Trânsito**, ou abrir a página com `#fluxo`). O painel e o mapa passam a mostrar o trânsito a circular como um mapa de vento: cada partícula segue o sentido permitido do troço (duplo sentido pela direita).
+
+- **Cor das partículas:** *Velocidade* (velocidade média estimada por troço), *Carga* (por onde a rede encaminha os percursos mais rápidos), *Sentido* (único / duplo) e *Diferença* (só depois de simular: mais ou menos tráfego do que na situação atual).
+- **Rua selecionada:** clicar numa rua mostra sentido, limite, velocidade média e carga. Pode alterar-se a rua inteira (troços com o mesmo nome e ligados entre si) ou só o troço clicado: sentido (duplo, sentido das setas, contra as setas, fechar), limite de velocidade e velocidade média (para simular abrandamentos).
+- **Zona 30:** desenhar uma área no mapa aplica 30 km/h às ruas lá dentro (autoestrada fica sempre de fora; estradas nacionais/regionais só se se pedir).
+- **Cenário:** lista das alterações (cada uma pode ser desfeita), tempo médio de viagem antes/depois, percursos que deixam de ser possíveis, troços com mais/menos carga e as ruas que recebem mais tráfego desviado. O cenário pode ser guardado num ficheiro `.json` e aberto mais tarde; nada é enviado para fora do browser.
+
+Suposições (documentadas também na própria página, em "Como isto é calculado"):
+- Limite: 30 km/h nas zonas 30 já marcadas na rede, 120 km/h na autoestrada, 50 km/h nas restantes.
+- Velocidade média estimada = mínimo entre a velocidade típica do tipo de via (a mesma tabela do modo "De carro") e 90% do limite; ruas com menos de 4 m de largura ficam 15% mais lentas. Ao atravessar um cruzamento (3+ troços) somam-se 10 s, como no modo "De carro".
+- Carga: intermediação (Brandes) amostrada a partir de 320 origens fixas, com os tempos acima. Mede a importância de cada troço nos percursos mais rápidos, não o número de veículos.
+
+Próximo passo previsto: substituir a velocidade estimada por velocidades em tempo real (ex. TomTom) quando essa integração existir.
+
 ## Estrutura
 
 ```
 index.html                      página única (mapa Leaflet, motor CSA + Dijkstra, tudo em JS puro)
+js/fluxo.js                     aba "Fluxo de Trânsito" (partículas, simulação de cenários, indicadores)
 data/
   tp/meta.json, tp/c/HH.json    dados de transporte público (por hora)
   tp/lines.json                 uma polilinha por percurso (camada "Linhas de transporte público")
   tp/live.json                  horário por viagem do dia de referência (camada "Simulação em tempo real")
   road/graph.json               grafo da rede viária (nós + arestas, carro e a pé)
+  road/fluxo.json               troços circuláveis com geometria, sentido, limite e velocidade típica (aba Fluxo)
 pipeline/
   build_demo_gtfs.py            gera um GTFS sintético de reserva (só se não houver um GTFS real)
   filter_gtfs_bbox.py           filtra um GTFS grande (ex. UNIR, toda a AMP) às viagens perto da área de estudo (inclui shapes.txt)
@@ -59,6 +78,7 @@ pipeline/
   build_explore_povoa.py        lê o GTFS combinado → data/tp/meta.json, tp/c/*, tp/live.json
   build_lines.py                lê o GTFS combinado → data/tp/lines.json (linhas, reais ou aproximadas)
   build_road_real.py            lê a rede viária municipal real (shapefile) → data/road/graph.json
+  build_fluxo.py                lê a mesma rede viária (shapefile ou GeoJSON) → data/road/fluxo.json
   build_road_demo.py            alternativa de reserva: grelha sintética (carro + a pé), só se não houver shapefile
   importar_censos2021.py        lê um ficheiro BGRI 2021 do INE e preenche a população em data/tp/meta.json
   importar_poi_osm.py           descarrega pontos de interesse do OpenStreetMap (Overpass) → data/poi/poi.json
@@ -87,6 +107,7 @@ python3 build_explore_povoa.py ../data_src/gtfs_combined --dia 20261020 --fonte 
 python3 build_lines.py ../data_src/gtfs_combined
 python3 build_road_real.py <shapefile .shp da rede viária municipal>
 # (ou, só se não houver shapefile disponível: python3 build_road_demo.py)
+python3 build_fluxo.py <shapefile .shp (ou GeoJSON) da rede viária municipal>
 ```
 
 `build_explore_povoa.py` regenera `data/tp/meta.json` do zero — apaga sempre o campo de população, por isso corre sempre `importar_censos2021.py` a seguir (ver abaixo).

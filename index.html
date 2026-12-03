@@ -156,6 +156,89 @@
   .foot { margin-top: 12px; color: var(--text2); font-size: 11.5px; }
   .busy { position: fixed; right: 18px; bottom: 34px; z-index: 900; font: 500 12px 'Open Sans', sans-serif; color: var(--text2); background: var(--panel); border: 1px solid var(--rule); border-radius: 999px; padding: 6px 12px; display: none; }
 
+  /* ---------------- abas: Alcance | Fluxo de Trânsito ---------------- */
+  .abas { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: #11162B; border: 1px solid var(--rule); border-radius: 13px; padding: 4px; margin: 0 0 14px; }
+  .abas button { font: 700 13px 'Open Sans', sans-serif; color: var(--text2); background: none; border: 0; border-radius: 10px; padding: 9px 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 7px; transition: background .15s ease, color .15s ease; }
+  .abas button:hover { color: var(--text); }
+  .abas button[aria-selected="true"] { background: var(--blue); color: #fff; box-shadow: 0 4px 14px rgba(89,111,255,.35); }
+  .abas svg { width: 16px; height: 16px; flex: none; }
+  /* no modo fluxo, o mapa mostra só a camada de fluxo (as camadas do alcance ficam escondidas, não apagadas) */
+  body.modo-fluxo .leaflet-overlay-pane, body.modo-fluxo .leaflet-marker-pane, body.modo-fluxo .leaflet-tooltip-pane,
+  body.modo-fluxo .leaflet-popup-pane, body.modo-fluxo .ctx-ctl-wrap, body.modo-fluxo .busy { display: none !important; }
+
+  /* ---------------- aba Fluxo de Trânsito ---------------- */
+  .fx-camada { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 410; }
+  .fx-c-part { z-index: 420; } .fx-c-sel { z-index: 430; }
+  .leaflet-container.fx-a-desenhar, .leaflet-container.fx-a-desenhar .leaflet-interactive { cursor: crosshair !important; }
+  .fx-faixa { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 950; max-width: calc(100% - 32px);
+    background: var(--panel); border: 1px solid #facc15; color: var(--text); padding: 8px 14px; border-radius: 999px;
+    font: 600 12.5px 'Open Sans', sans-serif; box-shadow: 0 10px 30px rgba(0,0,0,.4); backdrop-filter: blur(8px); text-align: center; }
+  .fx-faixa kbd { font: 700 11px 'Open Sans', sans-serif; background: #151B36; border: 1px solid var(--rule); border-radius: 4px; padding: 1px 5px; }
+  .fx-estado { font-size: 12.5px; color: var(--text2); background: #11162B; border: 1px solid var(--rule); border-radius: 10px; padding: 8px 10px; margin: 4px 0 6px; }
+  .fx-estado.erro { border-color: #FF5C7A; color: #FFC2CC; }
+  .fx-sec { border-top: 1px solid var(--rule); padding-top: 12px; margin-top: 14px; }
+  .fx-sec-h { font: 600 11px 'Open Sans', sans-serif; letter-spacing: 1px; text-transform: uppercase; color: var(--text2); margin-bottom: 8px; }
+  .fx-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px solid var(--rule); border-radius: 12px; padding: 3px; gap: 2px; }
+  .fx-seg button { font: 600 12.5px 'Open Sans', sans-serif; color: var(--text2); background: none; border: 0; border-radius: 9px; padding: 7px 4px; cursor: pointer; }
+  .fx-seg button[aria-pressed="true"] { background: #1A2147; color: var(--text); }
+  .fx-seg button:disabled { opacity: .35; cursor: not-allowed; }
+  .fx-seg-2 { margin-bottom: 4px; }
+  .fx-legenda { margin-top: 10px; }
+  .fx-rampa { height: 10px; border-radius: 3px; }
+  .fx-rampa-t { display: flex; justify-content: space-between; font: 500 11px 'Open Sans', sans-serif; color: var(--text2); margin-top: 3px; }
+  .fx-chave { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text2); margin: 4px 0; }
+  .fx-chave i { width: 20px; height: 3px; border-radius: 2px; display: inline-block; }
+  .fx-chave i.tr { background: repeating-linear-gradient(90deg, #9ca3af 0 4px, transparent 4px 8px); }
+  .fx-dica { color: var(--text2); font-size: 12px; margin-top: 6px; }
+  #panel details.fx-mini { margin-top: 10px; border-top: 0; padding-top: 0; }
+  .fx-linha { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; font-size: 12.5px; }
+  .fx-linha label { color: var(--text2); }
+  .fx-linha input[type=range] { width: 170px; height: 22px; margin: 0; }
+  #aba-fluxo input[type=range]#fx-vm { margin-top: 0; }
+  .fx-btn { font: 600 12.5px 'Open Sans', sans-serif; color: var(--text); background: #151B36; border: 1px solid var(--rule); border-radius: 9px; padding: 8px 11px; cursor: pointer; }
+  .fx-btn:hover:not(:disabled) { background: #1E2653; }
+  .fx-btn:disabled { opacity: .4; cursor: default; }
+  .fx-prim { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .fx-prim:hover:not(:disabled) { background: #6C80FF; }
+  .fx-larga { width: 100%; margin-top: 10px; }
+  .fx-chk { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text2); cursor: pointer; margin-top: 8px; }
+  .fx-chk input { accent-color: var(--blue); }
+  .fx-vazio { color: var(--text2); font-size: 12.5px; background: #11162B; border: 1px dashed var(--rule); border-radius: 10px; padding: 10px 12px; }
+  .fx-sel-titulo { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; font-size: 15px; }
+  .fx-sel-meta { color: var(--text2); font-size: 12px; margin: 2px 0 10px; }
+  .fx-x { background: none; border: 0; color: var(--text2); font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 7px; border-radius: 6px; flex: none; }
+  .fx-x:hover { color: var(--text); background: #151B36; }
+  .fx-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0 4px; }
+  .fx-tiles div { background: #11162B; border: 1px solid var(--rule); border-radius: 10px; padding: 7px 8px; min-width: 0; }
+  .fx-tiles span { display: block; font: 600 10px 'Open Sans', sans-serif; letter-spacing: .6px; text-transform: uppercase; color: var(--text2); }
+  .fx-tiles b { font: 700 13px 'Open Sans', sans-serif; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+  .fx-rot { font: 600 12.5px 'Open Sans', sans-serif; margin: 12px 0 6px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .fx-rot small { font-weight: 400; color: var(--text2); }
+  .fx-val { color: var(--aqua); }
+  .fx-grade { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .fx-grade button, .fx-chips button { font: 600 12px 'Open Sans', sans-serif; color: var(--text); background: #11162B; border: 1px solid var(--rule); cursor: pointer; }
+  .fx-grade button { text-align: left; border-radius: 9px; padding: 8px 9px; }
+  .fx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .fx-chips button { min-width: 42px; border-radius: 999px; padding: 6px 10px; font-weight: 700; }
+  .fx-grade button:hover, .fx-chips button:hover { background: #151B36; }
+  .fx-grade button[aria-pressed="true"], .fx-chips button[aria-pressed="true"] { border-color: var(--aqua); background: rgba(38,255,219,.10); }
+  .fx-ind div { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; padding: 6px 0; border-bottom: 1px solid var(--rule); }
+  .fx-ind span { color: var(--text2); }
+  .fx-ind b { font-weight: 700; text-align: right; white-space: nowrap; }
+  .fx-ind em { font-style: normal; margin-left: 6px; }
+  .fx-ind em.pior { color: #FF86BD; } .fx-ind em.melhor { color: var(--aqua); }
+  .fx-ind em.mais { color: #FB923C; } .fx-ind em.menos { color: #60A5FA; }
+  .fx-top { margin: 0; padding-left: 20px; font-size: 12.5px; }
+  .fx-link { background: none; border: 0; color: var(--text); font: 600 12.5px 'Open Sans', sans-serif; padding: 2px 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; text-align: left; }
+  .fx-alts { list-style: none; margin: 0; padding: 0; }
+  .fx-alts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; padding: 6px 4px 6px 9px; background: #11162B; border: 1px solid var(--rule); border-left: 3px solid #E879F9; border-radius: 8px; margin: 5px 0; }
+  .fx-ficheiros { margin-top: 12px; }
+  .fx-ficheiros .fx-btn { flex: 1; }
+  @media (max-width: 720px) {
+    .fx-faixa { top: 10px; font-size: 12px; }
+    .fx-tiles { grid-template-columns: repeat(2, 1fr); }
+  }
+
   .origin { width: 22px; height: 22px; border-radius: 50%; background: #fff; border: 4px solid #000;
             box-shadow: 0 0 0 3px rgba(255,255,255,.3), 0 0 18px rgba(255,255,255,.5); cursor: grab; }
 
@@ -172,6 +255,14 @@
 <div class="busy" id="busy">a carregar…</div>
 
 <aside id="panel">
+  <div class="abas" role="tablist" aria-label="Ferramenta">
+    <button type="button" role="tab" id="tab-alcance" aria-selected="true" aria-controls="aba-alcance">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.4" opacity=".55"/><circle cx="8" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/></svg>Alcance</button>
+    <button type="button" role="tab" id="tab-fluxo" aria-selected="false" aria-controls="aba-fluxo" tabindex="-1">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 5c2.5-2 5-2 7 0s4.5 2 6 0M1.5 10.5c2.5-2 5-2 7 0s4.5 2 6 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>Fluxo de Trânsito</button>
+  </div>
+
+  <div id="aba-alcance" role="tabpanel" aria-labelledby="tab-alcance">
   <div class="brand">
     <span class="demo-badge" id="demo-badge">DEMONSTRAÇÃO</span>
   </div>
@@ -225,12 +316,17 @@
     <p><b>De carro</b> e <b>a pé:</b> Dijkstra sobre a rede viária municipal <b>real</b> (geometria e classificação por tipo de via, sentido e vias só pedonais/cicláveis) — o carro usa só as vias com acesso automóvel, respeitando os sentidos únicos; o modo a pé já pode usar passeios, ciclovias e atalhos só pedonais que o carro não pode, e exclui auto-estradas. As velocidades por tipo de via são uma suposição documentada (os campos de velocidade do próprio ficheiro municipal estavam todos preenchidos com um valor genérico, não calibrado), aplicada sobre a topologia real — não uma velocidade inventada numa grelha inventada. Numa área deste tamanho, de carro cobre-se rapidamente a maior parte da área em 60 min — é precisamente o contraste que vale a pena ver contra o transporte público e contra o alcance a pé. Ver o README do projeto para mais detalhe sobre esta suposição.</p>
     <p>Esta versão cobre a Póvoa de Varzim e Vila do Conde (moldura tracejada); o alcance é cortado na borda.</p>
   </details>
+  </div>
+
+  <div id="aba-fluxo" role="tabpanel" aria-labelledby="tab-fluxo" hidden></div>
+
   <div class="foot">Protótipo — ver README no repositório para o estado de cada fonte de dados. Inspirado em <a href="https://github.com/ilyas-ku/rhein-main-transit-reach" target="_blank" rel="noopener" style="color:inherit">rhein-main-transit-reach</a> / <a href="https://github.com/ilyas-ku/munich-transit-reach" target="_blank" rel="noopener" style="color:inherit">munich-transit-reach</a> (ilyas-ku), com <a href="https://leafletjs.com/" target="_blank" rel="noopener" style="color:inherit">Leaflet</a>. Basemap © <a href="https://www.esri.com" style="color:inherit">Esri</a>, HERE, Garmin, © <a href="https://www.openstreetmap.org/copyright" style="color:inherit">OpenStreetMap</a> contributors. Geocodificação Nominatim.</div>
 </aside>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/d3-array@3.2.4/dist/d3-array.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/d3-contour@4.0.2/dist/d3-contour.min.js"></script>
+<script src="js/fluxo.js"></script>
 <script>
 // ------------------------------------------------------------------ settings
 const BANDS = [20, 30, 40, 50, 60];
@@ -268,6 +364,36 @@ if (innerWidth <= 720) map.setView([origin[0] - .05, origin[1]], 11);
 L.tileLayer(ESRI + "World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { maxZoom: 17, maxNativeZoom: 16, pane: "shadowPane", opacity: .9 }).addTo(map);
 
 const fmtT = s => `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}`;
+
+// ------------------------------------------------------------------ abas: Alcance | Fluxo de Trânsito
+// O fluxo vive em js/fluxo.js e desenha na mesma instância do mapa; ao mudar de aba, as camadas
+// do alcance ficam escondidas (CSS em body.modo-fluxo) e o clique no mapa passa a selecionar ruas.
+let modoApp = "alcance", redesenharAlcance = null;
+function mudarAba(aba) {
+  if (aba === modoApp) return;
+  modoApp = aba;
+  const fluxo = aba === "fluxo";
+  $("tab-alcance").setAttribute("aria-selected", String(!fluxo)); $("tab-alcance").tabIndex = fluxo ? -1 : 0;
+  $("tab-fluxo").setAttribute("aria-selected", String(fluxo)); $("tab-fluxo").tabIndex = fluxo ? 0 : -1;
+  $("aba-alcance").hidden = fluxo; $("aba-fluxo").hidden = !fluxo;
+  document.body.classList.toggle("modo-fluxo", fluxo);
+  $("panel").scrollTop = 0;
+  if (fluxo) {
+    window.FluxoTransito.ativar({ map, painel: $("aba-fluxo") });
+    history.replaceState(null, "", `${location.search}#fluxo`);
+  } else {
+    window.FluxoTransito.desativar();
+    if (redesenharAlcance) redesenharAlcance();
+  }
+}
+$("tab-alcance").addEventListener("click", () => mudarAba("alcance"));
+$("tab-fluxo").addEventListener("click", () => mudarAba("fluxo"));
+document.querySelector(".abas").addEventListener("keydown", ev => {
+  if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+  const prox = modoApp === "alcance" ? "fluxo" : "alcance";
+  mudarAba(prox); $("tab-" + prox).focus(); ev.preventDefault();
+});
+if (location.hash === "#fluxo") mudarAba("fluxo");
 
 Promise.all([
   fetch("data/tp/meta.json").then(r => r.json()),
@@ -497,7 +623,7 @@ Promise.all([
   const marker = L.marker(origin, { draggable: true, keyboard: true, zIndexOffset: 1000, title: "Partida",
     icon: L.divIcon({ className: "", iconSize: [30, 30], iconAnchor: [15, 15], html: '<div class="origin"></div>' }) }).addTo(map);
   marker.on("dragend", () => { const p = marker.getLatLng(); setOrigin([p.lat, p.lng], ""); });
-  map.on("click", ev => setOrigin([ev.latlng.lat, ev.latlng.lng], ""));
+  map.on("click", ev => { if (modoApp === "alcance") setOrigin([ev.latlng.lat, ev.latlng.lng], ""); });
 
   const inside = p => p[0] > S && p[0] < N && p[1] > W && p[1] < E;
   function setOrigin(p, name) { origin = p; placeName = name; marker.setLatLng(p); draw(); }
@@ -539,7 +665,7 @@ Promise.all([
       ? `Partida: <b>${placeName || origin[0].toFixed(4) + ", " + origin[1].toFixed(4)}</b><br>Clica no mapa ou arrasta o ponto branco para mudar a partida.`
       : "Fora da área com dados — escolhe um ponto na Póvoa de Varzim ou Vila do Conde.";
     legend();
-    history.replaceState(null, "", `${location.search}#${origin[0].toFixed(5)},${origin[1].toFixed(5)},${$("dep").value},,${view}`);
+    if (modoApp === "alcance") history.replaceState(null, "", `${location.search}#${origin[0].toFixed(5)},${origin[1].toFixed(5)},${$("dep").value},,${view}`);
     bandLayer.clearLayers(); roadLayer.clearLayers();
     if (!inside(origin)) { $("rows").innerHTML = ""; return; }
 
@@ -973,6 +1099,7 @@ Promise.all([
     });
   }
 
+  redesenharAlcance = draw;
   draw();
 });
 </script>
