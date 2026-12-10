@@ -6,7 +6,7 @@ Até onde se chega, a partir de um ponto e hora escolhidos, em transporte públi
 
 Protótipo da Câmara Municipal da Póvoa de Varzim.
 
-## Estado atual (2026-11-09)
+## Estado atual (2026-12-10)
 
 | Camada | Estado | Fonte |
 |---|---|---|
@@ -19,7 +19,7 @@ Protótipo da Câmara Municipal da Póvoa de Varzim.
 | Pontos de interesse | Opcional, script pronto, camada ligada por omissão | OpenStreetMap (Overpass) |
 | Linhas de transporte público | **Real** (Metro, UNIR); **aproximada** (Mov Cávado, sem shapes.txt na fonte) | GTFS `shapes.txt` |
 | Simulação em tempo real | Simulada a partir do horário (não é GTFS-RT) | horário real do dia de referência |
-| Fluxo de trânsito (aba) | Rede, edificado e terreno **reais**; procura **estimada** (Censos 2021 + IMOB 2017), não calibrada com contagens | rede viária municipal, implantação do edificado, MDT LiDAR, BGRI 2021 |
+| Fluxo de trânsito (aba) | Rede, edificado, terreno e números de polícia **reais**; procura **estimada** (fogos por tipologia + Censos 2021 + IMOB 2017), não calibrada com contagens | rede viária municipal, implantação do edificado, MDT LiDAR, números de polícia e frações, BGRI 2021 |
 
 Área de estudo: concelho da Póvoa de Varzim (7 freguesias) + Vila do Conde. A rede viária (modos "De carro" e "A pé") é a rede municipal da Póvoa de Varzim — não inclui Vila do Conde, que é outro concelho com rede própria; por isso esses dois modos não alcançam Vila do Conde, mesmo estando dentro da moldura de estudo. O transporte público (Metro, UNIR, Mov Cávado) não tem esta limitação.
 
@@ -48,14 +48,22 @@ Clicar no mapa ou arrastar o marcador branco muda o ponto de partida; a pesquisa
 
 Segunda aba do painel (botão **Fluxo de Trânsito**, ou abrir a página com `#fluxo`). É um simulador de tráfego da hora de ponta: o painel e o mapa mostram os veículos como partículas (mais partículas onde passa mais trânsito, mais lentas onde há fila) e permitem testar alterações.
 
-- **Procura:** viagens de carro da hora escolhida (ponta da manhã, ponta da tarde, fora de ponta), entre ~200 zonas com habitantes (Censos 2021) e empregos estimados pelo edificado, e as portas de entrada do concelho (A28, A7, estradas nacionais e municipais). O cursor "Procura" testa mais ou menos trânsito (50–150%).
+- **Procura:** viagens de carro da hora escolhida (ponta da manhã, ponta da tarde, fora de ponta), entre ~200 zonas e as portas de entrada do concelho (A28, A7, estradas nacionais e municipais). Por omissão, os habitantes vêm dos **números de polícia**: fogos por tipologia (T0 a T5) × pessoas por fogo, com a taxa de ocupação acertada ao total dos Censos 2021; moradias sem frações contam como um fogo. Os empregos vêm das frações não habitacionais (comércio, serviços, indústria…). O interruptor "Habitantes a partir de" troca para a grelha dos Censos 2021. O cursor "Procura" testa mais ou menos trânsito (50–150%).
+- **Carga urbana:** cada número de polícia é ligado ao troço de rua mais próximo (até 60 m); cada rua fica com os fogos, habitantes, automóveis (1,2 por fogo ocupado) e empregos que serve, e a densidade em habitantes por 100 m.
+- **Novo empreendimento:** indicar fogos e empregos e tocar no mapa; as viagens geradas entram na zona mais próxima e o trânsito é recalculado.
 - **Oferta:** capacidade e velocidade de cada troço a partir da largura da faixa, número de vias, pavimento, inclinação (LiDAR) e limite de velocidade.
 - **Afetação:** equilíbrio de utilizador (cada condutor escolhe o caminho mais rápido) pelo algoritmo de Frank-Wolfe, com curvas tempo-volume BPR, num Web Worker (`js/fluxo-motor.js`). Fechar uma rua, inverter um sentido, baixar um limite, tirar uma via ou reduzir a capacidade (obras) redistribui o trânsito.
-- **Cor do mapa:** nível de serviço (bom / médio / mau, pela ocupação fluxo ÷ capacidade), fluxo (veículos/hora), velocidade, sentido, peões e diferença face à situação atual.
+- **Cor do mapa:** nível de serviço (bom / médio / mau, pela ocupação fluxo ÷ capacidade), fluxo (veículos/hora), velocidade, capacidade (veículos/hora por sentido), carga urbana, peões, sentido e diferença face à situação atual.
 - **Peões:** para cada rua, o espaço entre a faixa de rodagem e as fachadas (do lado mais apertado), comparado com o corredor livre de 1,20 m / 1,50 m do DL 163/2006: boas condições, cumpre o mínimo, abaixo do mínimo, sem espaço para passeio; mais ruas pedonais, só viárias e sem frente edificada. Inclinação média e do pior trecho pelo modelo digital do terreno.
 - **Cenário:** lista de alterações (cada uma pode ser desfeita), zona 30 desenhada no mapa, comparação de tempo médio de viagem, tempo total ao volante, velocidade média, km com nível mau e viagens sem caminho; ruas que recebem mais trânsito e ruas que passam a nível mau; guardar e abrir em `.json`. Nada sai do browser.
 
 Todas as suposições (taxas de viagem do IMOB 2017, capacidades por via, curvas BPR, volumes das portas) estão no bloco `PARAMETROS` de `pipeline/build_fluxo.py`, são copiadas para `data/road/fluxo.json` e explicadas na página em "Como isto é calculado". **O modelo não está calibrado com contagens:** os valores absolutos são estimativas; as comparações entre cenários são o mais fiável. Próximos passos: calibrar com contagens (Telraam, IMT) e velocidades em tempo real (TomTom).
+
+**LiDAR e largura das ruas.** Foi testado medir a largura da faixa pelos lancis no modelo digital do terreno (1 m e 50 cm). A correlação com a largura cadastrada ficou em 0,24–0,28 (erro médio 1,3–2 m), insuficiente para corrigir larguras; o LiDAR é usado só para a inclinação. Para medir larguras será preciso a nuvem de pontos classificada ou um levantamento.
+
+**Telemóvel.** Em ecrãs estreitos o painel fica em baixo e recolhe com o botão "Ver mapa"; ao desenhar uma zona 30 o painel recolhe e a faixa no topo tem os botões Aplicar e Cancelar.
+
+**Testes.** `node tests/testar_fluxo.js` verifica o motor sobre os dados reais: todas as viagens afetadas, conservação do fluxo nos nós, rua fechada sem trânsito, sentido proibido sem fluxo, inversão de sentido, redução de capacidade, aumento de procura, limite 30 km/h, empreendimento e os três períodos.
 
 O pipeline também corrige erros de topologia da rede antes de calcular: liga pontas soltas a 2,5 m de outro troço (junções em T), junta pontas sobrepostas com níveis diferentes e inverte sentidos únicos impossíveis (sem entrada ou sem saída, ou faixas de autoestrada desenhadas ao contrário). Os troços corrigidos ficam assinalados na página.
 
@@ -64,7 +72,8 @@ O pipeline também corrige erros de topologia da rede antes de calcular: liga po
 ```
 index.html                      página única (mapa Leaflet, motor CSA + Dijkstra, tudo em JS puro)
 js/fluxo.js                     aba "Fluxo de Trânsito" (mapa, painel, cenários, indicadores)
-js/fluxo-motor.js               motor de afetação (Frank-Wolfe + BPR), corre num Web Worker
+js/fluxo-motor.js               motor de afetação (Frank-Wolfe + BPR) e procura, corre num Web Worker
+tests/testar_fluxo.js           testes do motor sobre data/road/fluxo.json (node)
 data/
   tp/meta.json, tp/c/HH.json    dados de transporte público (por hora)
   tp/lines.json                 uma polilinha por percurso (camada "Linhas de transporte público")
@@ -108,7 +117,8 @@ python3 build_lines.py ../data_src/gtfs_combined
 python3 build_road_real.py <shapefile .shp da rede viária municipal>
 # (ou, só se não houver shapefile disponível: python3 build_road_demo.py)
 python3 build_fluxo.py <shapefile da rede viária municipal> --edificado <implantação do edificado> \
-    --terreno <modelo digital do terreno> --limite <limite do concelho>
+    --terreno <modelo digital do terreno> --limite <limite do concelho> \
+    --npolicia <CSV agregado de números de polícia: x, y, uso, utilização, tipologia, n>
 ```
 
 `build_explore_povoa.py` regenera `data/tp/meta.json` do zero — apaga sempre o campo de população, por isso corre sempre `importar_censos2021.py` a seguir (ver abaixo).

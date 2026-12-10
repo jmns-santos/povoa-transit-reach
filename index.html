@@ -173,6 +173,11 @@
   .fx-faixa { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 950; max-width: calc(100% - 32px);
     background: var(--panel); border: 1px solid #facc15; color: var(--text); padding: 8px 14px; border-radius: 999px;
     font: 600 12.5px 'Open Sans', sans-serif; box-shadow: 0 10px 30px rgba(0,0,0,.4); backdrop-filter: blur(8px); text-align: center; }
+  .fx-faixa { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  .fx-faixa[hidden] { display: none; }
+  .fx-faixa button { font: 700 12px 'Open Sans', sans-serif; border-radius: 999px; padding: 6px 12px; border: 1px solid var(--rule); background: #151B36; color: var(--text); cursor: pointer; min-height: 32px; }
+  .fx-faixa button[data-a="ok"] { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .fx-faixa button:disabled { opacity: .4; cursor: default; }
   .fx-faixa kbd { font: 700 11px 'Open Sans', sans-serif; background: #151B36; border: 1px solid var(--rule); border-radius: 4px; padding: 1px 5px; }
   .fx-estado { font-size: 12.5px; color: var(--text2); background: #11162B; border: 1px solid var(--rule); border-radius: 10px; padding: 8px 10px; margin: 4px 0 6px; }
   .fx-estado.erro { border-color: #FF5C7A; color: #FFC2CC; }
@@ -234,6 +239,10 @@
   .fx-alts { list-style: none; margin: 0; padding: 0; }
   .fx-alts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; padding: 6px 4px 6px 9px; background: #11162B; border: 1px solid var(--rule); border-left: 3px solid #E879F9; border-radius: 8px; margin: 5px 0; }
   .fx-seg-3 { grid-auto-flow: row; grid-template-columns: repeat(3, 1fr); }
+  .fx-seg-4 { grid-auto-flow: row; grid-template-columns: repeat(4, 1fr); }
+  .fx-seg-4 button { padding: 7px 2px; font-size: 11.5px; }
+  .fx-num { width: 96px; font: 600 13px 'Open Sans', sans-serif; color: var(--text); background: #11162B; border: 1px solid var(--rule); border-radius: 8px; padding: 6px 8px; text-align: right; }
+  .fx-linha label small { font-weight: 400; }
   .fx-seg-3 button { padding: 7px 3px; font-size: 12px; }
   .fx-pt { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
   .fx-ficha { margin: 6px 0 4px; border: 1px solid var(--rule); border-radius: 10px; padding: 4px 10px; background: #0F1430; }
@@ -260,6 +269,8 @@
     .fx-faixa { top: 10px; font-size: 12px; }
     .fx-tiles { grid-template-columns: repeat(2, 1fr); }
     .fx-seg-3 button { font-size: 11.5px; }
+    .fx-seg-4 button { font-size: 11px; padding: 8px 1px; }
+    .fx-grade button, .fx-chips button, .fx-seg button, .fx-btn { min-height: 38px; }
   }
 
   .origin { width: 22px; height: 22px; border-radius: 50%; background: #fff; border: 4px solid #000;
@@ -270,7 +281,14 @@
     h1 { font-size: 21px; }
     .lead { display: none; }
     .leaflet-control-zoom { display: none; }
+    /* telemóvel: o painel pode recolher-se para deixar o mapa quase inteiro */
+    .painel-alternar { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; background: none; border: 0; color: var(--text2); font: 600 11.5px 'Open Sans', sans-serif; padding: 0 0 8px; margin-top: -6px; cursor: pointer; }
+    .painel-alternar span { width: 42px; height: 4px; border-radius: 4px; background: #3A4370; }
+    body.painel-recolhido #panel { max-height: 132px; overflow: hidden; }
+    body.painel-recolhido #panel .abas { margin-bottom: 6px; }
+    #panel { transition: max-height .2s ease; }
   }
+  @media (min-width: 721px) { .painel-alternar { display: none; } }
 </style>
 </head>
 <body>
@@ -278,6 +296,7 @@
 <div class="busy" id="busy">a carregar…</div>
 
 <aside id="panel">
+  <button type="button" id="painel-alternar" class="painel-alternar" aria-expanded="true" aria-controls="panel" title="Recolher o painel para ver o mapa"><span></span><b>Ver mapa</b></button>
   <div class="abas" role="tablist" aria-label="Ferramenta">
     <button type="button" role="tab" id="tab-alcance" aria-selected="true" aria-controls="aba-alcance">
       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.4" opacity=".55"/><circle cx="8" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/></svg>Alcance</button>
@@ -410,6 +429,17 @@ function mudarAba(aba) {
     if (redesenharAlcance) redesenharAlcance();
   }
 }
+$("painel-alternar").addEventListener("click", () => {
+  const recolher = !document.body.classList.contains("painel-recolhido");
+  document.body.classList.toggle("painel-recolhido", recolher);
+  $("painel-alternar").setAttribute("aria-expanded", String(!recolher));
+  $("painel-alternar").querySelector("b").textContent = recolher ? "Ver painel" : "Ver mapa";
+  if (!recolher) $("panel").scrollTop = 0;
+});
+window.addEventListener("fluxo-painel", ev => {   // o fluxo pede para recolher/abrir o painel (só tem efeito no telemóvel)
+  const rec = !!(ev.detail && ev.detail.recolher);
+  if (document.body.classList.contains("painel-recolhido") !== rec) $("painel-alternar").click();
+});
 $("tab-alcance").addEventListener("click", () => mudarAba("alcance"));
 $("tab-fluxo").addEventListener("click", () => mudarAba("fluxo"));
 document.querySelector(".abas").addEventListener("keydown", ev => {

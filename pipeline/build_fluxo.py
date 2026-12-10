@@ -14,6 +14,11 @@ Entradas (todas locais; nada é descarregado):
   --limite      limite do concelho (polígono). Serve para encontrar as portas de
                 entrada e saída da rede. Opcional (sem ele usam-se as pontas soltas
                 das vias principais).
+  --npolicia    cópia local agregada dos números de polícia com as frações (CSV com x, y em
+                PT-TM06, uso_np, utilizacao, tipologia, n). Dá os fogos, habitantes,
+                automóveis e empregos de cada número de polícia, para a procura e a carga
+                urbana de cada rua. Só se usam contagens por utilização e tipologia.
+                Opcional.
   população     grelha dos Censos 2021 já guardada em data/tp/meta.json.
 
 O ficheiro de saída leva só o que a página precisa: geometria simplificada dos
@@ -85,6 +90,12 @@ PARAMETROS = {
     "porta_volume_nome": {"A7": 600, "ACESSO": 300},   # A7 começa aqui; ramais de nó cortados no limite
     "porta_atravessamento": {"A": 0.8, "N": 0.3, "M": 0.15, "L": 0.05},
     "porta_distancia_limite_m": 40,
+    # números de polícia e frações (habitantes e automóveis por fogo; empregos por fração)
+    "pessoas_por_tipologia": {"T0": 1.2, "T1": 1.6, "T2": 2.4, "T3": 2.9, "T4": 3.2, "T5": 3.5, "outra": 2.6},
+    "moradia_sem_fracoes_tipologia": "T3",
+    "automoveis_por_fogo_ocupado": 1.2,
+    "empregos_por_fracao": {"comercio": 3, "servicos": 4, "escritorio": 4, "galeria": 8, "industria": 12, "armazem": 2},
+    "npolicia_distancia_max_m": 60,      # número de polícia -> troço de rua mais próximo
     "zona_celulas": 3,                   # zonas = blocos de 3x3 células da grelha de população (~600 m)
     "zona_ligacoes": 8,                  # nós da rede a que cada zona se liga (no máximo)
     "zona_raio_m": 400,                  # ...dentro deste raio (os 3 mais próximos entram sempre)
@@ -385,6 +396,41 @@ def empregos_edificado(b):
     return ab * f
 
 
+def ler_npolicia(caminho):
+    """Lê a cópia agregada (uma linha por número de polícia, utilização e tipologia)."""
+    import csv
+    import unicodedata
+    P = PARAMETROS
+    def norm(s):
+        return unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower().strip()
+    pts = {}
+    with open(caminho, encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            k = (float(r["x"]), float(r["y"]))
+            d = pts.setdefault(k, {"fog": 0, "pes": 0.0, "emp": 0.0, "uso": norm(r["uso_np"])})
+            n = int(float(r["n"] or 0))
+            u, tp = norm(r["utilizacao"]), (r["tipologia"] or "").strip().upper()
+            if n <= 0 or "totaliz" in u or "TOTALIZ" in tp:
+                continue
+            if "habita" in u:
+                d["fog"] += n
+                d["pes"] += n * P["pessoas_por_tipologia"].get(tp[:2] if tp[:2] in P["pessoas_por_tipologia"] else "outra",
+                                                              P["pessoas_por_tipologia"]["outra"])
+            else:
+                E = P["empregos_por_fracao"]
+                for chave, nome in (("galeria", "galeria"), ("escrit", "escritorio"), ("comerc", "comercio"),
+                                    ("servic", "servicos"), ("industr", "industria"), ("armaz", "armazem")):
+                    if chave in u:
+                        d["emp"] += n * E[nome]
+                        break
+    for d in pts.values():  # moradia sem frações registadas
+        if d["fog"] == 0 and d["emp"] == 0 and "habita" in d["uso"]:
+            d["fog"] = 1; d["pes"] = P["pessoas_por_tipologia"][P["moradia_sem_fracoes_tipologia"]]
+    xy = np.array(list(pts.keys()))
+    v = list(pts.values())
+    return xy, np.array([d["fog"] for d in v], float), np.array([d["pes"] for d in v]), np.array([d["emp"] for d in v])
+
+
 def dijkstra_multi(n, arestas, fontes):
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import dijkstra
@@ -402,6 +448,7 @@ def main():
     ap.add_argument("--terreno")
     ap.add_argument("--limite")
     ap.add_argument("--camada-limite")
+    ap.add_argument("--npolicia")
     args = ap.parse_args()
     P = PARAMETROS
     import geopandas as gpd
@@ -634,12 +681,41 @@ def main():
             if 0 <= r_ < rows and 0 <= c_ < cols:
                 k = (r_ // Z) * zc + (c_ // Z)
                 zemp[k] += e_; zx[k] += pt.x * e_; zy[k] += pt.y * e_; zw[k] += e_
+    zpop_np, zemp_np = np.zeros(zr * zc), np.zeros(zr * zc)
+    ocup = None
+    if args.npolicia:
+        import shapely
+        xy, fog, pes, empn = ler_npolicia(args.npolicia)
+        ocup = float(pop.sum() / max(pes.sum(), 1))   # fogos vagos e de uso sazonal: acerta ao total dos Censos
+        ll = gpd.GeoSeries(gpd.points_from_xy(xy[:, 0], xy[:, 1]), crs=CRS_METRICO).to_crs(4326)
+        for (lon, lat), p_, e_ in zip(np.c_[ll.x, ll.y], pes * ocup, empn):
+            r_, c_ = int((lat - box[0]) / dlat), int((lon - box[1]) / dlon)
+            if 0 <= r_ < rows and 0 <= c_ < cols:
+                k = (r_ // Z) * zc + (c_ // Z)
+                zpop_np[k] += p_; zemp_np[k] += e_
+                if zpop[k] == 0 and zemp[k] == 0:
+                    zx[k] += lon * (p_ + e_); zy[k] += lat * (p_ + e_); zw[k] += p_ + e_
+        # carga urbana de cada troço: o número de polícia conta para a rua mais próxima
+        carro_idx = [k for k in range(len(S["s"])) if S["k"][k]]
+        arv_r = shapely.STRtree([geoms[k] for k in carro_idx])
+        Pp = shapely.points(xy)
+        ii, jj = arv_r.query_nearest(Pp, max_distance=P["npolicia_distancia_max_m"], return_distance=False, all_matches=False)
+        for nome in ("hab", "fog", "car", "emp"):
+            S[nome] = [0.0] * len(S["s"])
+        for a_, b_ in zip(ii, jj):
+            k = carro_idx[b_]
+            S["fog"][k] += fog[a_]; S["hab"][k] += pes[a_] * ocup; S["emp"][k] += empn[a_]
+            S["car"][k] += fog[a_] * min(ocup, 1) * P["automoveis_por_fogo_ocupado"]
+        for nome in ("hab", "fog", "car", "emp"):
+            S[nome] = [round(x) for x in S[nome]]
+        print(f"Números de polícia: {len(xy)} | fogos {fog.sum():.0f} | habitantes (x{ocup:.2f} ocupação) {pes.sum() * ocup:.0f} | "
+              f"empregos {empn.sum():.0f} | ligados a uma rua {len(ii)}")
     cand = [n for n in range(N) if saida_de[n] and entrada_em[n] and (cat_no[n] - {"A", "R"})]
     cand_m = nos_m[cand]
     arv = cKDTree(cand_m)
     zonas = []
     for k in range(zr * zc):
-        if zpop[k] + zemp[k] < 5 or zw[k] <= 0:
+        if zpop[k] + zemp[k] + zpop_np[k] + zemp_np[k] < 5 or zw[k] <= 0:
             continue
         lon, lat = zx[k] / zw[k], zy[k] / zw[k]
         pm = gpd.GeoSeries([Point(lon, lat)], crs=4326).to_crs(CRS_METRICO).iloc[0]
@@ -649,8 +725,12 @@ def main():
         ligs = [[int(cand[j]), int(round(float(d)))] for n_, (d, j) in enumerate(zip(np.atleast_1d(dist), np.atleast_1d(ii)))
                 if d < 1500 and (n_ < 3 or d < P["zona_raio_m"])]
         if ligs:
-            zonas.append({"x": int(round(lon * ESCALA)), "y": int(round(lat * ESCALA)), "pop": int(round(zpop[k])),
-                          "emp": int(round(zemp[k])), "lig": ligs})
+            z_ = {"x": int(round(lon * ESCALA)), "y": int(round(lat * ESCALA)), "pop": int(round(zpop[k])),
+                  "emp": int(round(zemp[k])), "lig": ligs}
+            if args.npolicia:
+                z_["pop_censos"], z_["emp_edif"] = z_["pop"], z_["emp"]
+                z_["pop"], z_["emp"] = int(round(zpop_np[k])), int(round(zemp_np[k]))
+            zonas.append(z_)
     print(f"Zonas: {len(zonas)} | habitantes {sum(z['pop'] for z in zonas)} | empregos estimados {sum(z['emp'] for z in zonas)}")
 
     # --- portas de entrada e saída: pontas da rede no limite do concelho (ou fora dele)
@@ -713,45 +793,53 @@ def main():
                 tempo[o, d] = min(tv[n] for n in w["sai"])
     f = np.exp(-P["beta_gravitico_por_min"] * np.where(np.isfinite(tempo), tempo, 0) / 60.0)
     f[~np.isfinite(tempo)] = 0
-    atr = np.array([z["emp"] + P["atracao_por_habitante"] * z["pop"] for z in zonas], float)
     vol_sai = np.array([p["vol"] if p["sai"] else 0 for p in portas], float)
     g = P["viagens_auto_por_habitante_ponta"]
-    T = np.zeros((nz + ng, nz + ng))
-    for o, z in enumerate(zonas):
-        prod = z["pop"] * g
-        w_int = atr * f[o, :nz]; w_int[o] = 0  # as viagens dentro da própria zona não usam a rede principal
-        w_ext = vol_sai * f[o, nz:]
-        if w_int.sum() > 0:
-            T[o, :nz] += prod * P["fracao_interna"] * w_int / w_int.sum()
-        if w_ext.sum() > 0:
-            T[o, nz:] += prod * (1 - P["fracao_interna"]) * w_ext / w_ext.sum()
-    for gi, p in enumerate(portas):
-        if not p["ent"]:
-            continue
-        o = nz + gi
-        tau = P["porta_atravessamento"][p["cat"]]
-        w_th = vol_sai * f[o, nz:]; w_th[gi] = 0
-        w_in = atr * f[o, :nz]
-        if w_th.sum() > 0:
-            T[o, nz:] += p["vol"] * tau * w_th / w_th.sum()
-        if w_in.sum() > 0:
-            T[o, :nz] += p["vol"] * (1 - tau) * w_in / w_in.sum()
-    total = float(T.sum())
-    od_o, od_d, od_v = [], [], []
-    for o in range(nz + ng):
-        row = T[o]
-        m = row >= 0.05
-        if not m.any():
-            continue
-        esc = row.sum() / row[m].sum()  # mantém o total da linha
-        for d in np.nonzero(m)[0]:
-            od_o.append(o); od_d.append(int(d)); od_v.append(round(float(row[d] * esc), 2))
-    ok = np.isfinite(tempo) & (T > 0)
-    tm = float((T[ok] * tempo[ok]).sum() / max(T[ok].sum(), 1) / 60)
-    print(f"Viagens na ponta da manhã: {total:.0f} veíc./h | pares OD: {len(od_v)} | tempo médio sem trânsito {tm:.1f} min")
+
+    def matriz(chave_pop, chave_emp):
+        atr = np.array([z[chave_emp] + P["atracao_por_habitante"] * z[chave_pop] for z in zonas], float)
+        T = np.zeros((nz + ng, nz + ng))
+        for o, z in enumerate(zonas):
+            prod = z[chave_pop] * g
+            w_int = atr * f[o, :nz]; w_int[o] = 0  # as viagens dentro da própria zona não usam a rede principal
+            w_ext = vol_sai * f[o, nz:]
+            if w_int.sum() > 0:
+                T[o, :nz] += prod * P["fracao_interna"] * w_int / w_int.sum()
+            if w_ext.sum() > 0:
+                T[o, nz:] += prod * (1 - P["fracao_interna"]) * w_ext / w_ext.sum()
+        for gi, p in enumerate(portas):
+            if not p["ent"]:
+                continue
+            o = nz + gi
+            tau = P["porta_atravessamento"][p["cat"]]
+            w_th = vol_sai * f[o, nz:]; w_th[gi] = 0
+            w_in = atr * f[o, :nz]
+            if w_th.sum() > 0:
+                T[o, nz:] += p["vol"] * tau * w_th / w_th.sum()
+            if w_in.sum() > 0:
+                T[o, :nz] += p["vol"] * (1 - tau) * w_in / w_in.sum()
+        total = float(T.sum())
+        od_o, od_d, od_v = [], [], []
+        for o in range(nz + ng):
+            row = T[o]
+            m = row >= 0.05
+            if not m.any():
+                continue
+            esc = row.sum() / row[m].sum()  # mantém o total da linha
+            for d in np.nonzero(m)[0]:
+                od_o.append(o); od_d.append(int(d)); od_v.append(round(float(row[d] * esc), 2))
+        ok = np.isfinite(tempo) & (T > 0)
+        tm = float((T[ok] * tempo[ok]).sum() / max(T[ok].sum(), 1) / 60)
+        return {"o": od_o, "d": od_d, "v": od_v, "total": round(total, 1)}, tm
+
+    od, tm = matriz("pop", "emp")
+    od_censos = matriz("pop_censos", "emp_edif")[0] if args.npolicia else None
+    total = od["total"]
+    print(f"Viagens na ponta da manhã: {total:.0f} veíc./h | pares OD: {len(od['v'])} | tempo médio sem trânsito {tm:.1f} min"
+          + (f" | com os Censos: {od_censos['total']:.0f}" if od_censos else ""))
 
     saida = {
-        "versao": 2,
+        "versao": 3,
         "gerado": datetime.date.today().isoformat(),
         "escala": ESCALA,
         "parametros": PARAMETROS,
@@ -761,12 +849,15 @@ def main():
         "segs": dict(S),
         "zonas": zonas,
         "portas": portas,
-        "od": {"o": od_o, "d": od_d, "v": od_v, "total": round(total, 1)},
+        "od": od,
+        "od_censos": od_censos,
+        "ocupacao_fogos": round(ocup, 3) if ocup else None,
         "fontes": {
             "rede": "rede viária municipal",
             "edificado": "implantação do edificado com pisos e uso" if args.edificado else None,
             "terreno": "modelo digital do terreno (LiDAR)" if args.terreno else None,
             "populacao": "Censos 2021 (BGRI), grelha de data/tp/meta.json",
+            "npolicia": "números de polícia e frações (fogos por tipologia, frações não habitacionais)" if args.npolicia else None,
             "procura": "IMOB 2017 (AMP), INE",
         },
         "contagem": {"trocos": len(S["s"]), "carro": int(sum(S["k"])), "nos": N, "zonas": nz, "portas": ng,

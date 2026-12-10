@@ -211,22 +211,48 @@
     }
     return r;
   }
-  // matriz da hora pedida: manhã (a da fonte), tarde (a mesma ao contrário) ou fora de ponta
-  function prepararProcura(D, periodo, fator) {
+  // matriz da hora pedida: manhã (a da fonte), tarde (a mesma ao contrário) ou fora de ponta.
+  // opcoes.fonte: "censos" usa a matriz feita com os Censos 2021 (se existir); por omissão a dos
+  // números de polícia. opcoes.extras: novos empreendimentos [{zona, pessoas, empregos}], que juntam
+  // viagens com o mesmo padrão de destinos (e de origens) da zona onde ficam.
+  function prepararProcura(D, periodo, fator, opcoes) {
+    opcoes = opcoes || {};
     const vac = D.parametros.velocidade_acesso_kmh / 3.6;
     const cent = D.zonas.map(z => ({ tipo: "z", lig: z.lig.map(([n, d]) => [n, d / vac]) }))
       .concat(D.portas.map(p => ({ tipo: "p", ent: p.ent, sai: p.sai })));
-    const od = D.od, o = [], d = [], v = [];
+    const od = opcoes.fonte === "censos" && D.od_censos ? D.od_censos : D.od;
+    const oo = od.o.slice(), dd = od.d.slice(), vv = od.v.slice();
+    if (opcoes.extras && opcoes.extras.length) {
+      const nz = D.zonas.length, g = D.parametros.viagens_auto_por_habitante_ponta;
+      let viagensZonas = 0, atrTot = 0;
+      for (let i = 0; i < od.v.length; i++) if (od.d[i] < nz) viagensZonas += od.v[i];
+      const popK = opcoes.fonte === "censos" && D.od_censos ? "pop_censos" : "pop";
+      const empK = opcoes.fonte === "censos" && D.od_censos ? "emp_edif" : "emp";
+      for (const z of D.zonas) atrTot += (z[empK] || 0) + D.parametros.atracao_por_habitante * (z[popK] || 0);
+      const porAtr = atrTot > 0 ? viagensZonas / atrTot : 0;
+      for (const x of opcoes.extras) {
+        const linha = [], coluna = [];
+        let sl = 0, sc = 0;
+        for (let i = 0; i < od.v.length; i++) {
+          if (od.o[i] === x.zona) { linha.push(i); sl += od.v[i]; }
+          if (od.d[i] === x.zona) { coluna.push(i); sc += od.v[i]; }
+        }
+        const prod = x.pessoas * g, atr = (x.empregos + D.parametros.atracao_por_habitante * x.pessoas) * porAtr;
+        if (sl > 0) for (const i of linha) { oo.push(x.zona); dd.push(od.d[i]); vv.push(prod * od.v[i] / sl); }
+        if (sc > 0) for (const i of coluna) { oo.push(od.o[i]); dd.push(x.zona); vv.push(atr * od.v[i] / sc); }
+      }
+    }
+    const o = [], d = [], v = [];
     const f = fator || 1;
     // uma porta só de entrada (ex.: ramal cortado no limite) não pode ser destino, nem uma só de
     // saída ser origem: na matriz invertida da tarde esses pares ficam de fora
     const podeOrigem = cent.map(c => c.tipo === "z" || c.ent.length > 0);
     const podeDestino = cent.map(c => c.tipo === "z" || c.sai.length > 0);
     const juntar = (a, b, val) => { if (podeOrigem[a] && podeDestino[b]) { o.push(a); d.push(b); v.push(val); } };
-    for (let i = 0; i < od.v.length; i++) {
-      if (periodo === "tarde") juntar(od.d[i], od.o[i], od.v[i] * f);
-      else if (periodo === "dia") { juntar(od.o[i], od.d[i], od.v[i] * f * 0.3); juntar(od.d[i], od.o[i], od.v[i] * f * 0.3); }
-      else juntar(od.o[i], od.d[i], od.v[i] * f);
+    for (let i = 0; i < vv.length; i++) {
+      if (periodo === "tarde") juntar(dd[i], oo[i], vv[i] * f);
+      else if (periodo === "dia") { juntar(oo[i], dd[i], vv[i] * f * 0.3); juntar(dd[i], oo[i], vv[i] * f * 0.3); }
+      else juntar(oo[i], dd[i], vv[i] * f);
     }
     return { cent, o, d, v };
   }

@@ -26,6 +26,8 @@ window.FluxoTransito = (function () {
     { max: Infinity, nome: "Mau (saturado)", cor: "#c026d3", txt: "acima da capacidade" },
   ];
   const RAMPA_VEL = [[5, "#c026d3"], [12, "#ef4444"], [22, "#f59e0b"], [32, "#eab308"], [45, "#84cc16"], [70, "#22c55e"], [100, "#38bdf8"]];
+  const RAMPA_CAP = [[0, "#7f1d1d"], [300, "#ef4444"], [600, "#f59e0b"], [900, "#eab308"], [1500, "#84cc16"], [2500, "#22c55e"], [3600, "#38bdf8"]];
+  const RAMPA_CARGA_U = [[0, "#1e293b"], [10, "#334155"], [40, "#0ea5e9"], [90, "#a3e635"], [160, "#facc15"], [240, "#f97316"], [300, "#ef4444"]];
   const RAMPA_FLUXO = [[0, "#1e3a5f"], [100, "#2563eb"], [300, "#06b6d4"], [600, "#a3e635"], [900, "#facc15"], [1300, "#f97316"], [1800, "#ef4444"]];
   const PED_COR = ["#475569", "#38bdf8", "#64748b", "#94a3b8", "#22c55e", "#a3e635", "#f59e0b", "#ef4444"];
   const PAV = ["Betuminoso", "Cubo ou calçada", "Terra", "Outro"];
@@ -40,7 +42,7 @@ window.FluxoTransito = (function () {
   let redeBase = null, rede = null;           // capacidade/tempos de cada troço dirigido
   let base = null, atual = null;              // resultados da afetação (situação atual e cenário)
   const cacheBase = {};
-  let periodo = "manha", fatorProcura = 1;
+  let periodo = "manha", fatorProcura = 1, fonte = "np", marcarEmp = false;
   let saidas = null;                          // troços dirigidos que saem de cada nó (para as partículas)
   let latMed = 41.4;
   let alteracoes = [], seqAlt = 0;
@@ -88,16 +90,25 @@ window.FluxoTransito = (function () {
         </div>
         <div class="fx-linha"><label for="fx-procura">Procura</label><input id="fx-procura" type="range" min="50" max="150" step="5" value="100"></div>
         <div class="fx-dica" id="fx-procura-txt"></div>
+        <div id="fx-fonte-bloco" hidden>
+          <div class="fx-rot">Habitantes a partir de</div>
+          <div class="fx-seg fx-seg-2" id="fx-fonte" role="group" aria-label="Fonte dos habitantes">
+            <button type="button" data-f="np" aria-pressed="true">Números de polícia</button>
+            <button type="button" data-f="censos" aria-pressed="false">Censos 2021</button>
+          </div>
+        </div>
       </div>
 
       <div class="fx-sec">
         <div class="fx-sec-h"><span>Cor do mapa</span></div>
-        <div class="fx-seg fx-seg-3" id="fx-modo" role="group" aria-label="Cor do mapa">
-          <button type="button" data-m="nivel" aria-pressed="true">Nível de serviço</button>
+        <div class="fx-seg fx-seg-4" id="fx-modo" role="group" aria-label="Cor do mapa">
+          <button type="button" data-m="nivel" aria-pressed="true">Nível</button>
           <button type="button" data-m="fluxo" aria-pressed="false">Fluxo</button>
           <button type="button" data-m="velocidade" aria-pressed="false">Velocidade</button>
-          <button type="button" data-m="sentido" aria-pressed="false">Sentido</button>
+          <button type="button" data-m="capacidade" aria-pressed="false">Capacidade</button>
+          <button type="button" data-m="carga" aria-pressed="false">Carga urbana</button>
           <button type="button" data-m="peoes" aria-pressed="false">Peões</button>
+          <button type="button" data-m="sentido" aria-pressed="false">Sentido</button>
           <button type="button" data-m="dif" aria-pressed="false" disabled title="Disponível depois de simulares uma alteração">Diferença</button>
         </div>
         <div id="fx-legenda" class="fx-legenda"></div>
@@ -169,6 +180,14 @@ window.FluxoTransito = (function () {
         </div>
       </div>
 
+      <div class="fx-sec">
+        <div class="fx-sec-h"><span>Novo empreendimento</span></div>
+        <div class="fx-dica" style="margin-top:0">Junta habitantes e empregos num sítio e vê o trânsito que geram.</div>
+        <div class="fx-linha"><label for="fx-emp-fogos">Fogos</label><input id="fx-emp-fogos" class="fx-num" type="number" min="0" max="5000" step="10" value="100" inputmode="numeric"></div>
+        <div class="fx-linha"><label for="fx-emp-empregos">Empregos <small>(comércio, serviços)</small></label><input id="fx-emp-empregos" class="fx-num" type="number" min="0" max="10000" step="10" value="0" inputmode="numeric"></div>
+        <button type="button" class="fx-btn fx-larga" id="fx-emp-marcar">Marcar o local no mapa</button>
+      </div>
+
       <div class="fx-sec" id="fx-cen">
         <div class="fx-sec-h"><span>Cenário</span></div>
         <div class="fx-vazio" id="fx-cen-vazio">Ainda sem alterações. A comparação com a situação atual aparece quando simulares uma mudança.</div>
@@ -210,6 +229,19 @@ window.FluxoTransito = (function () {
     raiz.querySelectorAll("#fx-vias button").forEach(b => b.addEventListener("click", () => mudarValor("vias", +b.dataset.v)));
     raiz.querySelectorAll("#fx-capf button").forEach(b => b.addEventListener("click", () => mudarValor("capacidade", +b.dataset.v / 100)));
     $("fx-sel-repor").addEventListener("click", reporSelecao);
+    raiz.querySelectorAll("#fx-fonte button").forEach(b => b.addEventListener("click", () => {
+      if (fonte === b.dataset.f) return;
+      fonte = b.dataset.f;
+      raiz.querySelectorAll("#fx-fonte button").forEach(x => x.setAttribute("aria-pressed", x === b));
+      recalcular(true);
+    }));
+    $("fx-emp-marcar").addEventListener("click", () => {
+      if (fase !== "pronto") return;
+      cancelarDesenho();
+      window.dispatchEvent(new CustomEvent("fluxo-painel", { detail: { recolher: true } }));
+      marcarEmp = true; faixaTexto("Toca ou clica no local do empreendimento.", false); faixa.hidden = false;
+      map.getContainer().classList.add("fx-a-desenhar");
+    });
     $("fx-z30").addEventListener("click", iniciarDesenho);
     $("fx-z30-ok").addEventListener("click", concluirDesenho);
     $("fx-z30-cancel").addEventListener("click", cancelarDesenho);
@@ -231,7 +263,8 @@ window.FluxoTransito = (function () {
   }
   function textoProcura(f) {
     if (!D) return "";
-    const tot = D.od.total * f * (periodo === "dia" ? 0.6 : 1);
+    const od = fonte === "censos" && D.od_censos ? D.od_censos : D.od;
+    const tot = od.total * f * (periodo === "dia" ? 0.6 : 1);
     return `${fmt(f * 100)}% da procura estimada: cerca de ${fmt(Math.round(tot / 100) * 100)} viagens de carro na ${PERIODOS[periodo]}.`;
   }
 
@@ -240,9 +273,11 @@ window.FluxoTransito = (function () {
     fase = "a-carregar"; estado("A carregar a rede viária…");
     fetch("data/road/fluxo.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(dados => {
-        if (!dados.versao || dados.versao < 2) throw new Error("versão");
+        if (!dados.versao || dados.versao < 3) throw new Error("versão");
         D = dados; prepararDados(); fase = "pronto";
         $("fx-procura-txt").textContent = textoProcura(1);
+        $("fx-fonte-bloco").hidden = !D.od_censos;
+        if (!D.od_censos) fonte = "censos";
         metodo();
         recalcular(true);
       })
@@ -301,7 +336,7 @@ window.FluxoTransito = (function () {
     }
     rede = alteracoes.length ? M.prepararRede(D, comp, ov) : redeBase;
   }
-  function chaveBase() { return periodo + "|" + fatorProcura; }
+  function chaveBase() { return periodo + "|" + fatorProcura + "|" + fonte; }
   // a afetação corre num Web Worker; se o browser não o permitir (ex.: página aberta como ficheiro
   // local), corre aqui mesmo, com a página parada uns segundos
   const pendentes = new Map();
@@ -329,7 +364,8 @@ window.FluxoTransito = (function () {
     return worker;
   }
   function pedirAfetacao(r, rotulo, ehBase) {
-    const procura = M.prepararProcura(D, periodo, fatorProcura);
+    const extras = ehBase ? [] : alteracoes.filter(a => a.tipo === "empreendimento").map(a => ({ zona: a.zona, pessoas: a.pessoas, empregos: a.empregos }));
+    const procura = M.prepararProcura(D, periodo, fatorProcura, { fonte, extras });
     const opcoes = { maxIt: 30, gap: 0.004 };
     if (!ehBase && base) opcoes.tempoInicial = base.tempo;
     const id = ++pedido;
@@ -416,8 +452,13 @@ window.FluxoTransito = (function () {
     cvRede = mk("fx-c-rede"); cvPart = mk("fx-c-part"); cvSel = mk("fx-c-sel");
     ctxRede = cvRede.getContext("2d"); ctxPart = cvPart.getContext("2d"); ctxSel = cvSel.getContext("2d");
     faixa = document.createElement("div"); faixa.className = "fx-faixa"; faixa.hidden = true;
-    faixa.innerHTML = 'A desenhar zona 30 — clica para marcar os cantos, duplo clique para terminar, <kbd>Esc</kbd> para cancelar.';
     cont.appendChild(faixa);
+    L.DomEvent.disableClickPropagation(faixa);
+    faixa.addEventListener("click", ev => {
+      const b = ev.target.closest("button"); if (!b) return;
+      if (b.dataset.a === "ok") concluirDesenho();
+      else if (b.dataset.a === "cancelar") { if (marcarEmp) pararMarcar(); else cancelarDesenho(); }
+    });
     redimensionar();
   }
   function mostrarCamadas(v) {
@@ -452,6 +493,7 @@ window.FluxoTransito = (function () {
     for (let k = 1; k < R.length; k++) if (v <= R[k][0]) return mistura(R[k - 1][1], R[k][1], (v - R[k - 1][0]) / (R[k][0] - R[k - 1][0]));
     return R[R.length - 1][1];
   }
+  function cargaDens(i) { return S.hab ? S.hab[i] / Math.max(comp[i], 20) * 100 : 0; }   // habitantes por 100 m
   function difFluxo(k) { return atual.fluxo[k] - (redeBase.ativo[k] ? base.fluxo[k] : 0); }
   function corDif(d) {
     const a = Math.abs(d);
@@ -465,6 +507,7 @@ window.FluxoTransito = (function () {
     if (modo === "nivel") return nivelDe(vcSl(k));
     if (modo === "fluxo") return Math.min(NBINS - 1, Math.floor(Math.min(fluxoSl(k), 1800) / 1800 * NBINS));
     if (modo === "velocidade") return Math.min(NBINS - 1, Math.floor(Math.min(velSl(k), 100) / 100 * NBINS));
+    if (modo === "capacidade") return Math.min(NBINS - 1, Math.floor(Math.min(rede.cap[k], 3600) / 3600 * NBINS));
     if (modo === "dif") { const d = Math.max(-600, Math.min(600, difFluxo(k))); return Math.round((d + 600) / 1200 * (NBINS - 1)); }
     return 0;
   }
@@ -473,6 +516,7 @@ window.FluxoTransito = (function () {
     if (modo === "nivel") return NIVEIS[b].cor;
     if (modo === "fluxo") return rampa(RAMPA_FLUXO, (b + 0.5) / NBINS * 1800);
     if (modo === "velocidade") return rampa(RAMPA_VEL, (b + 0.5) / NBINS * 100);
+    if (modo === "capacidade") return rampa(RAMPA_CAP, (b + 0.5) / NBINS * 3600);
     if (modo === "dif") return corDif(b / (NBINS - 1) * 1200 - 600);
     return "#ffffff";
   }
@@ -486,6 +530,7 @@ window.FluxoTransito = (function () {
   function corSegmento(i) {
     if (modo === "peoes") return PED_COR[S.pd[i]];
     if (!S.k[i]) return null;
+    if (modo === "carga") return S.hab ? rampa(RAMPA_CARGA_U, cargaDens(i)) : "#555";
     if (ov.dir[i] === 3) return "#9ca3af";
     const k = slotPrincipal(i);
     if (k < 0) return null;
@@ -493,6 +538,7 @@ window.FluxoTransito = (function () {
     if (modo === "nivel") return NIVEIS[nivelDe(vcSl(k))].cor;
     if (modo === "fluxo") return rampa(RAMPA_FLUXO, fluxoSl(k));
     if (modo === "velocidade") return rampa(RAMPA_VEL, velSl(k));
+    if (modo === "capacidade") return rampa(RAMPA_CAP, rede.cap[k]);
     if (modo === "dif") return corDif(difFluxo(k));
     return "#888";
   }
@@ -517,6 +563,7 @@ window.FluxoTransito = (function () {
       ctxRede.setLineDash(fechado ? [4, 4] : modo === "peoes" && S.pd[i] === 3 ? [2, 3] : []);
       let lw = LARG[S.c[i]] * fz;
       if (modo === "peoes") { ctxRede.globalAlpha = 0.85; lw = (S.pd[i] === 1 ? 2.4 : 2) * fz; }
+      else if (modo === "carga") { ctxRede.globalAlpha = 0.85; lw = (1 + Math.min(cargaDens(i) / 60, 4)) * fz; }
       else {
         ctxRede.globalAlpha = fechado ? 0.55 : modo === "dif" ? 0.5 : 0.36;
         if (fluxoLargura && S.k[i] && !fechado) {
@@ -603,7 +650,7 @@ window.FluxoTransito = (function () {
     ctxPart.globalCompositeOperation = "destination-in"; ctxPart.fillStyle = "rgba(0,0,0," + rasto + ")";
     ctxPart.fillRect(0, 0, cvPart.width, cvPart.height); ctxPart.restore();
     ctxPart.globalCompositeOperation = "source-over";
-    if (modo === "peoes") return;
+    if (modo === "peoes" || modo === "carga") return;
     for (let b = 0; b < NBINS; b++) bins[b].length = 0;
     const passo = mpp * velPx * dt;
     for (let p = 0; p < nPart; p++) {
@@ -677,6 +724,7 @@ window.FluxoTransito = (function () {
     const r = amb === "rua" ? rua : { segs: [i], orient: [1] };
     sel = { segs: r.segs, orient: r.orient, base: i, ambito: amb, nRua: rua.segs.length };
     desenharSelecao(); renderSelecao();
+    window.dispatchEvent(new CustomEvent("fluxo-painel", { detail: { recolher: false } }));
     const bloco = $("fx-sel"); if (bloco && bloco.scrollIntoView && raiz.scrollHeight > raiz.clientHeight) bloco.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
   function m1(v) { return v >= 0 ? fmt(v, 1) + " m" : "—"; }
@@ -715,6 +763,13 @@ window.FluxoTransito = (function () {
       ["Inclinação", S.i[i0] >= 0 ? `${fmt(S.i[i0], 1)}% média · ${fmt(S.im[i0], 1)}% no pior trecho` : "sem terreno (ou ponte)"],
       ["Pavimento", PAV[S.pv[i0]]],
     ];
+    if (S.hab && carro) {
+      let h = 0, f = 0, c = 0, e = 0; for (const i of s) { h += S.hab[i]; f += S.fog[i]; c += S.car[i]; e += S.emp[i]; }
+      linhas.push(["Servidos por " + (s.length > 1 ? "esta rua" : "este troço"), `${fmt(f)} fogos · ${fmt(h)} hab.`]);
+      linhas.push(["Automóveis dos residentes", `${fmt(c)} (estimados)`]);
+      linhas.push(["Empregos", fmt(e)]);
+      linhas.push(["Carga urbana", `${fmt(h / Math.max(L, 20) * 100)} hab. por 100 m`]);
+    }
     if (S.dc && S.dc[i0]) linhas.push(["Atenção", "sentido corrigido (vinha trocado nos dados)"]);
     $("fx-ficha").innerHTML = linhas.map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
     $("fx-controlos").hidden = !carro;
@@ -764,6 +819,12 @@ window.FluxoTransito = (function () {
           c += L;
         }
       });
+    }
+    for (const a of alteracoes) if (a.tipo === "empreendimento") {
+      const c = map.latLngToContainerPoint([a.lat, a.lng]);
+      ctxSel.beginPath(); ctxSel.arc(c.x, c.y, 9, 0, 7); ctxSel.fillStyle = "rgba(232,121,249,.9)"; ctxSel.fill();
+      ctxSel.lineWidth = 2; ctxSel.strokeStyle = "#fff"; ctxSel.stroke();
+      ctxSel.fillStyle = "#fff"; ctxSel.font = "bold 13px Open Sans, sans-serif"; ctxSel.textAlign = "center"; ctxSel.textBaseline = "middle"; ctxSel.fillText("+", c.x, c.y + 0.5);
     }
     if (desenho && desenho.pts.length) poligono(desenho.pts, "rgba(250,204,21,.12)", "#facc15", null, true);
   }
@@ -831,11 +892,40 @@ window.FluxoTransito = (function () {
   }
   function desfazer(id) { alteracoes = alteracoes.filter(a => a.id !== id); recalcular(false); }
 
+  // novo empreendimento: fica na zona mais próxima do ponto marcado
+  function pararMarcar() {
+    marcarEmp = false;
+    if (faixa) faixa.hidden = true;
+    if (map) map.getContainer().classList.remove("fx-a-desenhar");
+  }
+  function faixaTexto(txt, comOk) {
+    faixa.innerHTML = `<span>${txt}</span>` + (comOk ? '<button type="button" data-a="ok" disabled>Aplicar</button>' : "") + '<button type="button" data-a="cancelar">Cancelar</button>';
+  }
+  function zonaMaisProxima(ll) {
+    let best = 0, bd = Infinity;
+    D.zonas.forEach((z, i) => { const d = (z.y / D.escala - ll.lat) ** 2 + ((z.x / D.escala - ll.lng) * Math.cos(ll.lat * Math.PI / 180)) ** 2; if (d < bd) { bd = d; best = i; } });
+    return best;
+  }
+  function colocarEmpreendimento(ll) {
+    pararMarcar();
+    const fogos = Math.max(0, Math.min(5000, Math.round(+$("fx-emp-fogos").value || 0)));
+    const empregos = Math.max(0, Math.min(10000, Math.round(+$("fx-emp-empregos").value || 0)));
+    if (!fogos && !empregos) { aviso("Indica os fogos ou os empregos do empreendimento."); return; }
+    const pessoas = fogos * D.parametros.pessoas_por_tipologia.outra;
+    const n = alteracoes.filter(a => a.tipo === "empreendimento").length + 1;
+    alteracoes.push({ id: ++seqAlt, tipo: "empreendimento", segs: [], zona: zonaMaisProxima(ll), lat: ll.lat, lng: ll.lng, fogos, empregos, pessoas,
+      rotulo: `Empreendimento n.º ${n} — ${fmt(fogos)} fogos, ${fmt(empregos)} empregos` });
+    window.dispatchEvent(new CustomEvent("fluxo-painel", { detail: { recolher: false } }));
+    recalcular(false);
+  }
+
   // zona 30
   function iniciarDesenho() {
     if (fase !== "pronto") return;
     desenho = { pts: [] };
+    window.dispatchEvent(new CustomEvent("fluxo-painel", { detail: { recolher: true } }));
     $("fx-z30-inicio").hidden = true; $("fx-z30-ativo").hidden = false; $("fx-z30-ok").disabled = true;
+    faixaTexto("Zona 30: toca ou clica nos cantos (3 ou mais).", true);
     faixa.hidden = false; map.doubleClickZoom.disable(); map.getContainer().classList.add("fx-a-desenhar");
     desenharSelecao();
   }
@@ -868,6 +958,7 @@ window.FluxoTransito = (function () {
     const pts = desenho.pts.slice();
     cancelarDesenho();
     if (!segs.length) { aviso("A zona desenhada não tem ruas. Desenha-a sobre a rede viária."); return; }
+    window.dispatchEvent(new CustomEvent("fluxo-painel", { detail: { recolher: false } }));
     const nZ = alteracoes.filter(a => a.tipo === "zona30").length + 1;
     juntar({ tipo: "zona30", segs, valor: 30, poligono: pts, rotulo: `Zona 30 n.º ${nZ} — ${fmt(segs.length)} troços` });
   }
@@ -942,19 +1033,23 @@ window.FluxoTransito = (function () {
     const P = D.parametros, c = D.contagem;
     const lista = o => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(" · ");
     $("fx-metodo").innerHTML = `
-      <p><b>Procura.</b> ${fmt(c.zonas)} zonas de ~600 m com os habitantes dos Censos 2021 e empregos estimados pela área de comércio, serviços e indústria do edificado, mais ${fmt(c.portas)} portas de entrada do concelho (A28, A7, estradas nacionais e municipais). Cada habitante faz ${fmt(P.viagens_auto_por_habitante_ponta, 3)} viagens de carro na ponta da manhã (IMOB 2017 da AMP: 78,9% da população móvel, 2,72 deslocações por pessoa, 67,6% de automóvel; 75% como condutor; 10% na hora de ponta); ${fmt(P.fracao_interna * 100)}% ficam no concelho. Os destinos seguem um modelo gravítico (atração pelos empregos e serviços, ${fmt(P.beta_gravitico_por_min, 2)} por minuto). A tarde usa a mesma matriz ao contrário; fora de ponta, 60% nos dois sentidos.</p>
+      <p><b>Habitantes e carga urbana.</b> ${D.od_censos ? `Cada número de polícia conta os seus fogos (frações de habitação) e o tipo de cada fogo (T0 ${P.pessoas_por_tipologia.T0} pessoas … T4 ${P.pessoas_por_tipologia.T4}); a ocupação (${fmt((D.ocupacao_fogos || 0) * 100)}% dos fogos, por causa dos fogos vagos e de férias) acerta o total aos habitantes dos Censos 2021. ${fmt(P.automoveis_por_fogo_ocupado, 1)} automóveis por fogo ocupado. Frações de comércio, serviços, escritórios e indústria dão os empregos. Cada número de polícia conta para a rua mais próxima (até ${fmt(P.npolicia_distancia_max_m)} m): é a carga urbana dessa rua. Em alternativa pode usar-se a grelha dos Censos 2021.` : "Grelha dos Censos 2021."}</p>
+      <p><b>Procura.</b> ${fmt(c.zonas)} zonas de ~600 m com esses habitantes e empregos, mais ${fmt(c.portas)} portas de entrada do concelho (A28, A7, estradas nacionais e municipais). Cada habitante faz ${fmt(P.viagens_auto_por_habitante_ponta, 3)} viagens de carro na ponta da manhã (IMOB 2017 da AMP: 78,9% da população móvel, 2,72 deslocações por pessoa, 67,6% de automóvel; 75% como condutor; 10% na hora de ponta); ${fmt(P.fracao_interna * 100)}% ficam no concelho. Os destinos seguem um modelo gravítico (atração pelos empregos e serviços, ${fmt(P.beta_gravitico_por_min, 2)} por minuto). A tarde usa a mesma matriz ao contrário; fora de ponta, 60% nos dois sentidos.</p>
       <p><b>Oferta.</b> Capacidade por via (veículos/hora): ${lista(P.cap_via)} (A autoestrada, N nacional, R ramal, M municipal, L arruamento, O rua local). Vias por sentido pela largura da faixa; vias estreitas, de dois sentidos sem espaço para se cruzarem, calçada e terra perdem capacidade e velocidade. Velocidade sem trânsito: a típica do tipo de via, até 90% do limite. ${fmt(P.atraso_cruzamento_s)} s em cada cruzamento.</p>
       <p><b>Afetação.</b> Equilíbrio de utilizador (cada condutor escolhe o caminho mais rápido) pelo algoritmo de Frank-Wolfe, com curvas BPR (t = t0 × (1 + α (v/c)^β)). Uma alteração muda caminhos, não destinos nem a hora da viagem.</p>
       <p><b>Nível de serviço.</b> Pela ocupação (fluxo ÷ capacidade): bom abaixo de 60%, médio até 85%, mau acima.</p>
-      <p><b>Peões.</b> Largura entre fachadas medida na implantação do edificado, de 12 em 12 m, para cada lado da rua. O espaço lateral é a distância à fachada menos meia faixa de rodagem. O mínimo é o corredor livre de 1,20 m (1,50 m junto a estradas principais) do DL 163/2006, mais ${fmt(P.passeio_margem_m, 1)} m de lancil e mobiliário. A inclinação vem do modelo digital do terreno LiDAR (${fmt(c.com_inclinacao)} troços).</p>
+      <p><b>Empreendimentos.</b> Um empreendimento novo junta ${fmt(P.pessoas_por_tipologia.outra, 1)} pessoas por fogo (ocupado) e os empregos indicados à zona onde fica; as viagens novas seguem os destinos e origens dessa zona.</p>
+      <p><b>Peões.</b> Largura entre fachadas medida na implantação do edificado, de 12 em 12 m, para cada lado da rua. O espaço lateral é a distância à fachada menos meia faixa de rodagem. O mínimo é o corredor livre de 1,20 m (1,50 m junto a estradas principais) do DL 163/2006, mais ${fmt(P.passeio_margem_m, 1)} m de lancil e mobiliário. A inclinação vem do modelo digital do terreno LiDAR (${fmt(c.com_inclinacao)} troços). O LiDAR disponível é só o terreno (MDT): tentou-se medir a largura das faixas pelos lancis no MDT de 50 cm e não é fiável (erro mediano de 1–2 m), por isso a largura vem do SIG.</p>
       <p><b>Limites.</b> Não está calibrado com contagens: os valores absolutos são estimativas, as comparações entre cenários são o mais fiável. ${fmt(c.largura_estimada)} troços não têm largura medida (usa-se uma largura típica). A implantação do edificado é de 2014. Os semáforos e as prioridades nos cruzamentos não estão modelados um a um. Quando houver contagens (Telraam, IMT) ou velocidades em tempo real (TomTom), entram na calibração.</p>`;
   }
 
   // ------------------------------------------------------------------ guardar e abrir
   function guardarCenario() {
     const dados = {
-      formato: "fluxo-transito-cenario", versao: 2, rede: D.gerado, criado: new Date().toISOString(), periodo, procura: fatorProcura,
-      alteracoes: alteracoes.map(a => ({ tipo: a.tipo, rotulo: a.rotulo, chaves: a.segs.map(i => chaves[i]), valores: a.valores, valor: a.valor, poligono: a.poligono })),
+      formato: "fluxo-transito-cenario", versao: 3, rede: D.gerado, criado: new Date().toISOString(), periodo, procura: fatorProcura,
+      fonte,
+      alteracoes: alteracoes.map(a => ({ tipo: a.tipo, rotulo: a.rotulo, chaves: a.segs.map(i => chaves[i]), valores: a.valores, valor: a.valor, poligono: a.poligono,
+        lat: a.lat, lng: a.lng, fogos: a.fogos, empregos: a.empregos })),
     };
     const blob = new Blob([JSON.stringify(dados, null, 1)], { type: "application/json" });
     const url = URL.createObjectURL(blob), el = document.createElement("a");
@@ -973,6 +1068,13 @@ window.FluxoTransito = (function () {
       const TIPOS = ["sentido", "limite", "vias", "capacidade", "zona30"];
       let falta = 0, ignoradas = 0; const novas = [];
       for (const a of J.alteracoes) {
+        if (a.tipo === "empreendimento" && isFinite(a.lat) && isFinite(a.lng)) {
+          const fogos = Math.max(0, Math.min(5000, Math.round(+a.fogos || 0))), empregos = Math.max(0, Math.min(10000, Math.round(+a.empregos || 0)));
+          novas.push({ id: ++seqAlt, tipo: "empreendimento", segs: [], lat: +a.lat, lng: +a.lng, fogos, empregos,
+            pessoas: fogos * D.parametros.pessoas_por_tipologia.outra, zona: zonaMaisProxima({ lat: +a.lat, lng: +a.lng }),
+            rotulo: String(a.rotulo || "Empreendimento").slice(0, 140) });
+          continue;
+        }
         if (!TIPOS.includes(a.tipo) || !Array.isArray(a.chaves)) { ignoradas++; continue; }
         const segs = [], valores = [];
         a.chaves.forEach((k, j) => {
@@ -991,6 +1093,7 @@ window.FluxoTransito = (function () {
       }
       alteracoes = novas;
       if (J.periodo && PERIODOS[J.periodo]) { periodo = J.periodo; raiz.querySelectorAll("#fx-periodo button").forEach(b => b.setAttribute("aria-pressed", b.dataset.p === periodo)); }
+      if (J.fonte === "censos" || (J.fonte === "np" && D.od_censos)) { fonte = J.fonte; raiz.querySelectorAll("#fx-fonte button").forEach(b => b.setAttribute("aria-pressed", b.dataset.f === fonte)); }
       if (J.procura >= 0.5 && J.procura <= 1.5) { fatorProcura = +J.procura; $("fx-procura").value = Math.round(fatorProcura * 100); }
       recalcular(true).then(() => {
         const notas = [];
@@ -1024,6 +1127,16 @@ window.FluxoTransito = (function () {
       el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${gradiente(RAMPA_VEL, 100)})"></div>
         <div class="fx-rampa-t"><span>5</span><span>30</span><span>50</span><span>100 km/h</span></div>
         <div class="fx-dica">Velocidade a circular, já com o trânsito desta hora.</div>`;
+    } else if (modo === "capacidade") {
+      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${gradiente(RAMPA_CAP, 3600)})"></div>
+        <div class="fx-rampa-t"><span>0</span><span>900</span><span>1800</span><span>3600 veíc./h</span></div>
+        <div class="fx-dica">Veículos por hora que cada sentido aguenta, pela largura, vias, pavimento e tipo de via.</div>`;
+    } else if (modo === "carga") {
+      const tot = S && S.hab ? S.hab.reduce((a, b) => a + b, 0) : 0;
+      el.innerHTML = S && S.hab ? `<div class="fx-rampa" style="background:linear-gradient(90deg,${gradiente(RAMPA_CARGA_U, 300)})"></div>
+        <div class="fx-rampa-t"><span>0</span><span>100</span><span>200</span><span>300 hab./100 m</span></div>
+        <div class="fx-dica">Habitantes servidos por cada rua: fogos dos números de polícia (frações por tipologia), com a ocupação acertada aos Censos 2021 (${fmt(tot)} habitantes). Linhas mais grossas = mais carga.</div>`
+        : `<div class="fx-dica">Sem dados de números de polícia neste ficheiro.</div>`;
     } else if (modo === "sentido") {
       el.innerHTML = `<div class="fx-chave"><i style="background:${COR_UNICO}"></i>Sentido único</div>
         <div class="fx-chave"><i style="background:${COR_DUPLO}"></i>Duplo sentido (circula pela direita)</div>
@@ -1059,10 +1172,12 @@ window.FluxoTransito = (function () {
     map.on("moveend zoomend", () => { if (!ativo) return; emMovimento = false; aposMover(); });
     map.on("click", ev => {
       if (!ativo || fase !== "pronto") return;
+      if (marcarEmp) { colocarEmpreendimento(ev.latlng); return; }
       if (desenho) {
         const p = [ev.latlng.lat, ev.latlng.lng], u = desenho.pts[desenho.pts.length - 1];
         if (u) { const a = map.latLngToContainerPoint(u), b = ev.containerPoint; if (Math.hypot(a.x - b.x, a.y - b.y) < 6) return; }
         desenho.pts.push(p); $("fx-z30-ok").disabled = desenho.pts.length < 3;
+        const bOk = faixa.querySelector('[data-a="ok"]'); if (bOk) bOk.disabled = desenho.pts.length < 3;
         desenharSelecao(); return;
       }
       selecionar(maisProximo(ev.containerPoint));
@@ -1071,7 +1186,7 @@ window.FluxoTransito = (function () {
     window.addEventListener("resize", () => { if (!cvRede) return; redimensionar(); if (ativo) aposMover(); });
     document.addEventListener("keydown", ev => {
       if (!ativo || ev.key !== "Escape") return;
-      if (desenho) cancelarDesenho(); else if (sel) selecionar(-1);
+      if (marcarEmp) pararMarcar(); else if (desenho) cancelarDesenho(); else if (sel) selecionar(-1);
     });
   }
 
