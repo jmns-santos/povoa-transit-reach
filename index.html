@@ -208,7 +208,8 @@
   .fx-sel-meta { color: var(--text2); font-size: 12px; margin: 2px 0 10px; }
   .fx-x { background: none; border: 0; color: var(--text2); font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 7px; border-radius: 6px; flex: none; }
   .fx-x:hover { color: var(--text); background: #151B36; }
-  .fx-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0 4px; }
+  .fx-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 10px 0 4px; }
+  .fx-tiles small { font-weight: 500; color: var(--text2); font-size: 11px; }
   .fx-tiles div { background: #11162B; border: 1px solid var(--rule); border-radius: 10px; padding: 7px 8px; min-width: 0; }
   .fx-tiles span { display: block; font: 600 10px 'Open Sans', sans-serif; letter-spacing: .6px; text-transform: uppercase; color: var(--text2); }
   .fx-tiles b { font: 700 13px 'Open Sans', sans-serif; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
@@ -232,11 +233,33 @@
   .fx-link { background: none; border: 0; color: var(--text); font: 600 12.5px 'Open Sans', sans-serif; padding: 2px 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; text-align: left; }
   .fx-alts { list-style: none; margin: 0; padding: 0; }
   .fx-alts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; padding: 6px 4px 6px 9px; background: #11162B; border: 1px solid var(--rule); border-left: 3px solid #E879F9; border-radius: 8px; margin: 5px 0; }
+  .fx-seg-3 { grid-auto-flow: row; grid-template-columns: repeat(3, 1fr); }
+  .fx-seg-3 button { padding: 7px 3px; font-size: 12px; }
+  .fx-pt { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
+  .fx-ficha { margin: 6px 0 4px; border: 1px solid var(--rule); border-radius: 10px; padding: 4px 10px; background: #0F1430; }
+  .fx-ficha div { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 5px 0; border-bottom: 1px solid var(--rule); }
+  .fx-ficha div:last-child { border-bottom: 0; }
+  .fx-ficha span { color: var(--text2); white-space: nowrap; }
+  .fx-ficha b { font-weight: 600; text-align: right; }
+  .fx-barra { display: flex; height: 12px; border-radius: 4px; overflow: hidden; background: #11162B; margin: 2px 0 6px; }
+  .fx-barra i { display: block; height: 100%; }
+  .fx-barra-leg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--text2); margin-bottom: 6px; }
+  .fx-tabela { width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 4px; }
+  .fx-tabela th { text-align: left; font-weight: 500; color: var(--text2); padding: 5px 4px 5px 0; }
+  .fx-tabela td { text-align: right; padding: 5px 0 5px 6px; white-space: nowrap; font-weight: 600; }
+  .fx-tabela tr:first-child td { font: 600 10px 'Open Sans', sans-serif; letter-spacing: .6px; text-transform: uppercase; color: var(--text2); }
+  .fx-tabela tr + tr { border-top: 1px solid var(--rule); }
+  .fx-tabela em { font-style: normal; }
+  .fx-tabela em.pior, .fx-ind em.pior { color: #FF86BD; } .fx-tabela em.melhor { color: var(--aqua); }
+  .fx-top small { color: var(--text2); }
+  #fx-metodo p { font-size: 12px; color: var(--text2); line-height: 1.5; }
+  #fx-metodo b { color: var(--text); }
   .fx-ficheiros { margin-top: 12px; }
   .fx-ficheiros .fx-btn { flex: 1; }
   @media (max-width: 720px) {
     .fx-faixa { top: 10px; font-size: 12px; }
     .fx-tiles { grid-template-columns: repeat(2, 1fr); }
+    .fx-seg-3 button { font-size: 11.5px; }
   }
 
   .origin { width: 22px; height: 22px; border-radius: 50%; background: #fff; border: 4px solid #000;
@@ -326,6 +349,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/d3-array@3.2.4/dist/d3-array.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/d3-contour@4.0.2/dist/d3-contour.min.js"></script>
+<script src="js/fluxo-motor.js"></script>
 <script src="js/fluxo.js"></script>
 <script>
 // ------------------------------------------------------------------ settings

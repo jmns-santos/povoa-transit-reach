@@ -1,89 +1,110 @@
 /* Fluxo de Trânsito — aba do Póvoa Transit Reach.
  *
- * Partículas a circular na rede viária municipal, no sentido permitido de cada troço
- * (duplo sentido pela direita), coloridas pela velocidade média estimada, pela carga
- * estrutural ou pela diferença face à situação atual. Permite simular alterações de
- * sentido, limite de velocidade, velocidade média e zonas 30, e compara indicadores.
- *
- * Dados: data/road/fluxo.json (gerado por pipeline/build_fluxo.py). Nada é gravado em
- * lado nenhum: os cenários vivem no browser e podem ser guardados num ficheiro local.
+ * Simulador de tráfego da rede viária municipal:
+ *  - procura: viagens de carro da hora escolhida (zonas com habitantes e empregos, portas de
+ *    entrada do concelho), em data/road/fluxo.json, gerado por pipeline/build_fluxo.py;
+ *  - oferta: capacidade e velocidade de cada troço a partir da largura, número de vias,
+ *    pavimento, inclinação (LiDAR) e limite de velocidade;
+ *  - afetação: equilíbrio de Wardrop (Frank-Wolfe com curvas BPR) em js/fluxo-motor.js, num
+ *    Web Worker. Fechar uma rua, inverter um sentido, baixar um limite ou tirar uma via faz
+ *    o trânsito redistribuir-se e mostra onde congestiona.
+ * As partículas mostram os veículos: mais partículas onde passa mais trânsito, mais lentas
+ * onde há congestionamento. Nada sai do browser; os cenários podem ser guardados num ficheiro.
  */
 "use strict";
 window.FluxoTransito = (function () {
-  // ------------------------------------------------------------------ parâmetros
-  const AMOSTRAS = 320;          // origens usadas na carga estrutural e no tempo médio de viagem
-  const MAX_PART = 12000;
-  const NBINS = 24;
+  // ------------------------------------------------------------------ constantes
+  const MAX_PART = 12000, NBINS = 24;
   const LIMITES = [20, 30, 40, 50, 70, 90, 120];
   const LARG = { A: 2.6, N: 2.1, R: 1.7, M: 1.7, L: 1.25, O: 0.95 };
   const NOME_CAT = { A: "Autoestrada", N: "Estrada nacional ou regional", R: "Ramal", M: "Estrada municipal",
     L: "Arruamento ou caminho municipal", O: "Rua local" };
-  const RAMPA_VEL = [[5, "#ff2d55"], [15, "#fb923c"], [25, "#facc15"], [40, "#84cc16"], [60, "#2dd4bf"], [100, "#38bdf8"]];
-  const RAMPA_CARGA = ["#2dd4bf", "#84cc16", "#facc15", "#fb923c", "#ef4444", "#ff2d55"];
+  const NIVEIS = [                                   // ocupação = fluxo / capacidade
+    { max: 0.6, nome: "Bom", cor: "#22c55e", txt: "circula bem" },
+    { max: 0.85, nome: "Médio", cor: "#f59e0b", txt: "abranda, filas curtas" },
+    { max: 1.0, nome: "Mau", cor: "#ef4444", txt: "filas, perto da capacidade" },
+    { max: Infinity, nome: "Mau (saturado)", cor: "#c026d3", txt: "acima da capacidade" },
+  ];
+  const RAMPA_VEL = [[5, "#c026d3"], [12, "#ef4444"], [22, "#f59e0b"], [32, "#eab308"], [45, "#84cc16"], [70, "#22c55e"], [100, "#38bdf8"]];
+  const RAMPA_FLUXO = [[0, "#1e3a5f"], [100, "#2563eb"], [300, "#06b6d4"], [600, "#a3e635"], [900, "#facc15"], [1300, "#f97316"], [1800, "#ef4444"]];
+  const PED_COR = ["#475569", "#38bdf8", "#64748b", "#94a3b8", "#22c55e", "#a3e635", "#f59e0b", "#ef4444"];
+  const PAV = ["Betuminoso", "Cubo ou calçada", "Terra", "Outro"];
   const COR_UNICO = "#fbbf24", COR_DUPLO = "#7dd3fc", COR_ALTERADO = "rgba(232,121,249,.95)";
-  const LOGK = 400;
+  const PERIODOS = { manha: "ponta da manhã (8h–9h)", tarde: "ponta da tarde (18h–19h)", dia: "fora de ponta (meio do dia)" };
 
-  // ------------------------------------------------------------------ estado geral
+  // ------------------------------------------------------------------ estado
   let map = null, raiz = null, ativo = false, fase = "nada";   // nada | a-carregar | pronto | erro
-  let D = null;
-  let NN = 0, NS = 0, NSL = 0;
-  let segG, segCum, segBox, segLen, segCat, segNome, segS, segE, segVt, segVl0, segLg, segDir0, grau, chaves, nomes;
-  let segDir, segVl, segVm, segVel;
-  let slFrom, slTo, slW, ativoSl, saidas;
-  let fontes = [], distBase = null, bcBase = null, bcAtual = null, bMax = 1, percBase = null;
-  let indic = null;                      // indicadores do cenário atual
-  let latMed = 41.4, atrasoCruz = 10;
+  let D = null, M = null, S = null, NS = 0, NSL = 0, NN = 0, nomes = null, comp = null;
+  let segG, segCum, segBox, chaves, grau;
+  let ov0 = null, ov = null;                  // atributos originais e do cenário (dir, vl, vias, capf)
+  let redeBase = null, rede = null;           // capacidade/tempos de cada troço dirigido
+  let base = null, atual = null;              // resultados da afetação (situação atual e cenário)
+  const cacheBase = {};
+  let periodo = "manha", fatorProcura = 1;
+  let saidas = null;                          // troços dirigidos que saem de cada nó (para as partículas)
+  let latMed = 41.4;
   let alteracoes = [], seqAlt = 0;
-  let modo = "velocidade", mostrarRede = true, pausado = false;
-  let nPart = 4000, velPx = 34, rasto = 0.9;
-  let sel = null;                        // { segs:[...], orient:[...], base: i, ambito: "rua"|"troco" }
-  let desenho = null;                    // { pts:[[lat,lng],...], incluirN: bool } quando a desenhar zona 30
+  let modo = "nivel", mostrarRede = true, pausado = false;
+  let nPart = 5000, velPx = 30, rasto = 0.9;
+  let sel = null, desenho = null;
   let cvRede, cvPart, cvSel, ctxRede, ctxPart, ctxSel, faixa;
   let W = 0, H = 0, DPR = 1, escala = 1, ox = 0, oy = 0, mpp = 1, zoomAtual = 15;
-  let emMovimento = false, raf = 0, ultimo = 0, recalcPend = 0;
+  let emMovimento = false, raf = 0, ultimo = 0;
+  let worker = null, pedido = 0;
   const $ = id => document.getElementById(id);
   const fmt = (v, d = 0) => Number(v).toLocaleString("pt-PT", { minimumFractionDigits: d, maximumFractionDigits: d });
   const esc = t => String(t).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const nivelDe = vc => NIVEIS.findIndex(n => vc < n.max);
 
   // ------------------------------------------------------------------ API
   function ativar(opts) {
     map = opts.map; raiz = opts.painel; ativo = true;
     if (fase === "nada") {
       montarPainel(); criarCamadas(); ligarEventos(); carregar();
-      // primeira visita: aproximar ao centro da Póvoa, onde as partículas se leem melhor
       if (map.getZoom() < 14) map.setView([41.3815, -8.7605], 14);
     }
     mostrarCamadas(true);
     if (fase === "pronto") { aposMover(); arrancarAnimacao(); }
   }
   function desativar() {
-    ativo = false;
-    cancelarDesenho();
-    mostrarCamadas(false);
+    ativo = false; cancelarDesenho(); mostrarCamadas(false);
     cancelAnimationFrame(raf); raf = 0;
   }
 
-  // ------------------------------------------------------------------ painel (HTML)
+  // ------------------------------------------------------------------ painel
   function montarPainel() {
     raiz.innerHTML = `
-      <div class="brand"><span class="demo-badge" style="background:#7FD6FF">REDE REAL · VELOCIDADES ESTIMADAS</span></div>
+      <div class="brand"><span class="demo-badge" style="background:#7FD6FF">MODELO DE TRÁFEGO · PROCURA ESTIMADA</span></div>
       <h1>Como circula o trânsito?</h1>
-      <p class="lead">Cada partícula é um carro a seguir o sentido permitido da rua. Clica numa rua para ver a velocidade e simular alterações.</p>
+      <p class="lead">Simulação da hora de ponta na rede viária da Póvoa. Fecha uma rua, inverte um sentido ou tira uma via e vê para onde vai o trânsito e onde congestiona.</p>
       <div class="fx-estado" id="fx-estado" role="status" aria-live="polite">A carregar a rede viária…</div>
 
       <div class="fx-sec">
-        <div class="fx-sec-h"><span>Cor das partículas</span></div>
-        <div class="fx-seg" id="fx-modo" role="group" aria-label="Cor das partículas">
-          <button type="button" data-m="velocidade" aria-pressed="true">Velocidade</button>
-          <button type="button" data-m="carga" aria-pressed="false">Carga</button>
+        <div class="fx-sec-h"><span>Hora a simular</span></div>
+        <div class="fx-seg" id="fx-periodo" role="group" aria-label="Hora a simular">
+          <button type="button" data-p="manha" aria-pressed="true">Ponta manhã</button>
+          <button type="button" data-p="tarde" aria-pressed="false">Ponta tarde</button>
+          <button type="button" data-p="dia" aria-pressed="false">Fora de ponta</button>
+        </div>
+        <div class="fx-linha"><label for="fx-procura">Procura</label><input id="fx-procura" type="range" min="50" max="150" step="5" value="100"></div>
+        <div class="fx-dica" id="fx-procura-txt"></div>
+      </div>
+
+      <div class="fx-sec">
+        <div class="fx-sec-h"><span>Cor do mapa</span></div>
+        <div class="fx-seg fx-seg-3" id="fx-modo" role="group" aria-label="Cor do mapa">
+          <button type="button" data-m="nivel" aria-pressed="true">Nível de serviço</button>
+          <button type="button" data-m="fluxo" aria-pressed="false">Fluxo</button>
+          <button type="button" data-m="velocidade" aria-pressed="false">Velocidade</button>
           <button type="button" data-m="sentido" aria-pressed="false">Sentido</button>
+          <button type="button" data-m="peoes" aria-pressed="false">Peões</button>
           <button type="button" data-m="dif" aria-pressed="false" disabled title="Disponível depois de simulares uma alteração">Diferença</button>
         </div>
         <div id="fx-legenda" class="fx-legenda"></div>
         <details class="fx-mini">
           <summary>Ajustar animação</summary>
-          <div class="fx-linha"><label for="fx-n">Partículas</label><input id="fx-n" type="range" min="500" max="12000" step="250" value="4000"></div>
-          <div class="fx-linha"><label for="fx-vel">Rapidez</label><input id="fx-vel" type="range" min="5" max="110" step="1" value="34"></div>
+          <div class="fx-linha"><label for="fx-n">Partículas</label><input id="fx-n" type="range" min="500" max="12000" step="250" value="5000"></div>
+          <div class="fx-linha"><label for="fx-vel">Rapidez</label><input id="fx-vel" type="range" min="5" max="110" step="1" value="30"></div>
           <div class="fx-linha"><label for="fx-rasto">Rasto</label><input id="fx-rasto" type="range" min="0.70" max="0.97" step="0.01" value="0.90"></div>
           <div class="fx-linha">
             <button type="button" class="fx-btn" id="fx-pausa">Pausar animação</button>
@@ -92,35 +113,44 @@ window.FluxoTransito = (function () {
         </details>
       </div>
 
+      <div class="fx-sec">
+        <div class="fx-sec-h"><span>Rede nesta hora</span></div>
+        <div id="fx-rede-ind"></div>
+      </div>
+
       <div class="fx-sec" id="fx-sel">
         <div class="fx-sec-h"><span>Rua selecionada</span></div>
-        <div class="fx-vazio" id="fx-sel-vazio">Clica numa rua no mapa para veres o sentido, o limite, a velocidade média e a carga — e para simulares alterações.</div>
+        <div class="fx-vazio" id="fx-sel-vazio">Clica numa rua no mapa para veres o fluxo, a capacidade, a largura, o espaço para passeio e a inclinação — e para simulares alterações.</div>
         <div id="fx-sel-corpo" hidden>
           <div class="fx-sel-titulo"><b id="fx-sel-nome"></b><button type="button" class="fx-x" id="fx-sel-fechar" aria-label="Fechar seleção">×</button></div>
           <div class="fx-sel-meta" id="fx-sel-meta"></div>
-          <div class="fx-seg fx-seg-2" id="fx-ambito" role="group" aria-label="O que alterar">
-            <button type="button" data-a="rua" aria-pressed="true">Toda a rua</button>
-            <button type="button" data-a="troco" aria-pressed="false">Só este troço</button>
+          <div class="fx-tiles" id="fx-tiles"></div>
+          <div class="fx-ficha" id="fx-ficha"></div>
+          <div id="fx-controlos">
+            <div class="fx-seg fx-seg-2" id="fx-ambito" role="group" aria-label="O que alterar">
+              <button type="button" data-a="rua" aria-pressed="true">Toda a rua</button>
+              <button type="button" data-a="troco" aria-pressed="false">Só este troço</button>
+            </div>
+            <div class="fx-rot">Sentido <small>(as setas no mapa mostram a orientação)</small></div>
+            <div class="fx-grade" id="fx-sentidos">
+              <button type="button" data-d="0">⇄ Duplo sentido</button>
+              <button type="button" data-d="1">→ Sentido das setas</button>
+              <button type="button" data-d="2">← Contra as setas</button>
+              <button type="button" data-d="3">✕ Fechar ao trânsito</button>
+            </div>
+            <div class="fx-rot">Limite de velocidade <small>km/h</small></div>
+            <div class="fx-chips" id="fx-limites">${LIMITES.map(v => `<button type="button" data-v="${v}">${v}</button>`).join("")}</div>
+            <div class="fx-rot">Vias por sentido</div>
+            <div class="fx-chips" id="fx-vias">
+              <button type="button" data-v="0">Pela largura</button><button type="button" data-v="1">1</button><button type="button" data-v="2">2</button>
+            </div>
+            <div class="fx-rot">Capacidade disponível</div>
+            <div class="fx-chips" id="fx-capf">
+              ${[100, 75, 50, 25].map(v => `<button type="button" data-v="${v}">${v}%</button>`).join("")}
+            </div>
+            <div class="fx-dica">Para obras, estacionamento em 2.ª fila, cargas e descargas ou um semáforo novo.</div>
+            <button type="button" class="fx-btn fx-larga" id="fx-sel-repor">Repor esta rua</button>
           </div>
-          <div class="fx-tiles">
-            <div><span>Sentido</span><b id="fx-t-sent"></b></div>
-            <div><span>Limite</span><b id="fx-t-lim"></b></div>
-            <div><span>Vel. média</span><b id="fx-t-vel"></b></div>
-            <div><span>Carga</span><b id="fx-t-carga"></b></div>
-          </div>
-          <div class="fx-rot">Sentido <small>(as setas no mapa mostram a orientação)</small></div>
-          <div class="fx-grade" id="fx-sentidos">
-            <button type="button" data-d="0">⇄ Duplo sentido</button>
-            <button type="button" data-d="1">→ Sentido das setas</button>
-            <button type="button" data-d="2">← Contra as setas</button>
-            <button type="button" data-d="3">✕ Fechar ao trânsito</button>
-          </div>
-          <div class="fx-rot">Limite de velocidade</div>
-          <div class="fx-chips" id="fx-limites">${LIMITES.map(v => `<button type="button" data-v="${v}">${v}</button>`).join("")}</div>
-          <div class="fx-rot">Velocidade média <b class="fx-val" id="fx-vm-val"></b></div>
-          <input id="fx-vm" type="range" min="5" max="120" step="1" value="30" aria-describedby="fx-vm-dica">
-          <div class="fx-dica" id="fx-vm-dica">Estimada a partir do limite e do tipo de via. Baixa-a para simular um abrandamento (ex.: congestionamento, obras).</div>
-          <button type="button" class="fx-btn fx-larga" id="fx-sel-repor">Repor esta rua</button>
         </div>
       </div>
 
@@ -141,11 +171,13 @@ window.FluxoTransito = (function () {
 
       <div class="fx-sec" id="fx-cen">
         <div class="fx-sec-h"><span>Cenário</span></div>
-        <div class="fx-vazio" id="fx-cen-vazio">Ainda sem alterações. Os indicadores aparecem quando simulares uma mudança.</div>
+        <div class="fx-vazio" id="fx-cen-vazio">Ainda sem alterações. A comparação com a situação atual aparece quando simulares uma mudança.</div>
         <div id="fx-cen-corpo" hidden>
-          <div class="fx-ind" id="fx-ind"></div>
-          <div class="fx-rot" id="fx-top-t">Ruas que recebem mais tráfego</div>
+          <table class="fx-tabela" id="fx-comp"></table>
+          <div class="fx-rot" id="fx-top-t">Ruas com mais trânsito</div>
           <ol class="fx-top" id="fx-top"></ol>
+          <div class="fx-rot" id="fx-pior-t">Ruas que passam a nível mau</div>
+          <ol class="fx-top" id="fx-pior"></ol>
           <div class="fx-rot">Alterações</div>
           <ul class="fx-alts" id="fx-alts"></ul>
           <button type="button" class="fx-btn fx-larga" id="fx-repor-tudo">Repor tudo</button>
@@ -159,12 +191,12 @@ window.FluxoTransito = (function () {
 
       <details>
         <summary>Como isto é calculado</summary>
-        <p><b>Partículas:</b> seguem o sentido permitido de cada troço da rede viária municipal; nas ruas de duplo sentido circulam pela direita. Ficam de fora as vias pedonais, cicláveis, propostas e de acesso condicionado.</p>
-        <p><b>Velocidade média estimada:</b> a velocidade típica do tipo de via (a mesma suposição do modo "De carro"), sem passar de 90% do limite. O limite é 50 km/h dentro das localidades, 30 km/h nas zonas 30 já marcadas e 120 km/h na autoestrada. Ruas com menos de 4 m de largura ficam 15% mais lentas. Ao atravessar um cruzamento (3 ou mais troços) somam-se ${atrasoCruz} s. Não são medições: quando houver velocidades em tempo real, substituem esta estimativa.</p>
-        <p><b>Carga:</b> quantos dos percursos mais rápidos entre ${AMOSTRAS} origens e todos os pontos da rede passam em cada troço. Mostra por onde a rede encaminha o tráfego, não quantos carros passam.</p>
-        <p><b>Tempo médio de viagem:</b> média dos mesmos percursos, comparada entre a situação atual e o cenário.</p>
+        <div id="fx-metodo"></div>
       </details>`;
 
+    raiz.querySelectorAll("#fx-periodo button").forEach(b => b.addEventListener("click", () => mudarPeriodo(b.dataset.p)));
+    $("fx-procura").addEventListener("input", e => { $("fx-procura-txt").textContent = textoProcura(+e.target.value / 100); });
+    $("fx-procura").addEventListener("change", e => { fatorProcura = +e.target.value / 100; recalcular(true); });
     raiz.querySelectorAll("#fx-modo button").forEach(b => b.addEventListener("click", () => { if (!b.disabled) definirModo(b.dataset.m); }));
     $("fx-n").addEventListener("input", e => { const novo = +e.target.value; if (fase === "pronto") for (let p = nPart; p < novo; p++) nascer(p); nPart = novo; });
     $("fx-vel").addEventListener("input", e => { velPx = +e.target.value; });
@@ -172,18 +204,16 @@ window.FluxoTransito = (function () {
     $("fx-pausa").addEventListener("click", () => definirPausa(!pausado));
     $("fx-rede").addEventListener("change", e => { mostrarRede = e.target.checked; desenharRede(); });
     $("fx-sel-fechar").addEventListener("click", () => selecionar(-1));
-    raiz.querySelectorAll("#fx-ambito button").forEach(b => b.addEventListener("click", () => {
-      if (!sel) return; selecionar(sel.base, b.dataset.a);
-    }));
+    raiz.querySelectorAll("#fx-ambito button").forEach(b => b.addEventListener("click", () => { if (sel) selecionar(sel.base, b.dataset.a); }));
     raiz.querySelectorAll("#fx-sentidos button").forEach(b => b.addEventListener("click", () => mudarSentido(+b.dataset.d)));
-    raiz.querySelectorAll("#fx-limites button").forEach(b => b.addEventListener("click", () => mudarLimite(+b.dataset.v)));
-    $("fx-vm").addEventListener("input", e => { $("fx-vm-val").textContent = e.target.value + " km/h"; });
-    $("fx-vm").addEventListener("change", e => mudarVelocidade(+e.target.value));
+    raiz.querySelectorAll("#fx-limites button").forEach(b => b.addEventListener("click", () => mudarValor("limite", +b.dataset.v)));
+    raiz.querySelectorAll("#fx-vias button").forEach(b => b.addEventListener("click", () => mudarValor("vias", +b.dataset.v)));
+    raiz.querySelectorAll("#fx-capf button").forEach(b => b.addEventListener("click", () => mudarValor("capacidade", +b.dataset.v / 100)));
     $("fx-sel-repor").addEventListener("click", reporSelecao);
     $("fx-z30").addEventListener("click", iniciarDesenho);
     $("fx-z30-ok").addEventListener("click", concluirDesenho);
     $("fx-z30-cancel").addEventListener("click", cancelarDesenho);
-    $("fx-repor-tudo").addEventListener("click", () => { alteracoes = []; recalcular(); });
+    $("fx-repor-tudo").addEventListener("click", () => { alteracoes = []; recalcular(false); });
     $("fx-guardar").addEventListener("click", guardarCenario);
     $("fx-abrir").addEventListener("click", () => $("fx-ficheiro").click());
     $("fx-ficheiro").addEventListener("change", abrirCenario);
@@ -195,22 +225,32 @@ window.FluxoTransito = (function () {
     el.textContent = t; el.classList.toggle("erro", !!erro); el.hidden = !t;
   }
   let avisoT = 0;
-  function aviso(t) {                    // mensagem curta que desaparece sozinha
+  function aviso(t) {
     estado(t); clearTimeout(avisoT);
-    avisoT = setTimeout(() => { if ($("fx-estado").textContent === t) estado(""); }, 4000);
+    avisoT = setTimeout(() => { if ($("fx-estado") && $("fx-estado").textContent === t) estado(""); }, 4500);
+  }
+  function textoProcura(f) {
+    if (!D) return "";
+    const tot = D.od.total * f * (periodo === "dia" ? 0.6 : 1);
+    return `${fmt(f * 100)}% da procura estimada: cerca de ${fmt(Math.round(tot / 100) * 100)} viagens de carro na ${PERIODOS[periodo]}.`;
   }
 
   // ------------------------------------------------------------------ dados
   function carregar() {
     fase = "a-carregar"; estado("A carregar a rede viária…");
     fetch("data/road/fluxo.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(dados => { D = dados; prepararDados(); fase = "pronto"; arrancar(); })
+      .then(dados => {
+        if (!dados.versao || dados.versao < 2) throw new Error("versão");
+        D = dados; prepararDados(); fase = "pronto";
+        $("fx-procura-txt").textContent = textoProcura(1);
+        metodo();
+        recalcular(true);
+      })
       .catch(() => {
-        fase = "nada";
-        raiz.querySelector("#fx-estado").innerHTML = 'Não foi possível carregar a rede viária. <button type="button" class="fx-btn" id="fx-tentar">Tentar de novo</button>';
-        $("fx-estado").classList.add("erro");
-        $("fx-tentar").addEventListener("click", () => { fase = "a-carregar"; carregar(); });
         fase = "erro";
+        raiz.querySelector("#fx-estado").innerHTML = 'Não foi possível carregar a rede viária. <button type="button" class="fx-btn" id="fx-tentar">Tentar de novo</button>';
+        $("fx-estado").classList.add("erro"); $("fx-estado").hidden = false;
+        $("fx-tentar").addEventListener("click", () => carregar());
       });
   }
   function merc(lon, lat) {
@@ -218,179 +258,158 @@ window.FluxoTransito = (function () {
     return [(lon + 180) / 360 * 256, (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 256];
   }
   function prepararDados() {
-    const E = D.escala, S = D.segs;
-    atrasoCruz = D.atraso_cruzamento_s || 10;
-    nomes = D.nomes; NN = D.nos.length / 2; NS = S.s.length; NSL = NS * 2;
-    segG = new Array(NS); segCum = new Array(NS); segBox = new Float64Array(NS * 4); segLen = new Float64Array(NS);
-    segCat = S.c; segNome = S.n; segS = Int32Array.from(S.s); segE = Int32Array.from(S.e);
-    segVt = Float32Array.from(S.vt); segVl0 = Float32Array.from(S.vl); segLg = Float32Array.from(S.lg);
-    segDir0 = Int8Array.from(S.d); chaves = new Array(NS);
+    M = window.FluxoMotor;
+    const E = D.escala;
+    S = D.segs; nomes = D.nomes; NS = S.s.length; NSL = 2 * NS; NN = D.nos.length / 2;
+    comp = M.comprimentos(D);
+    segG = new Array(NS); segCum = new Array(NS); segBox = new Float64Array(NS * 4); chaves = new Array(NS);
     let somaLat = 0;
     for (let i = 0; i < NS; i++) {
-      const g = S.g[i], n = g.length / 2;
-      const a = new Float64Array(n * 2), cum = new Float64Array(n);
-      let ix = 0, iy = 0, acc = 0, plon = 0, plat = 0, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, fx = 0, fy = 0;
+      const g = S.g[i], n = g.length / 2, a = new Float64Array(n * 2), cum = new Float64Array(n);
+      let ix = 0, iy = 0, plon = 0, plat = 0, acc = 0, fx = 0, fy = 0, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
       for (let j = 0; j < n; j++) {
         ix += g[2 * j]; iy += g[2 * j + 1];
-        if (j === 0) { fx = ix; fy = iy; }
+        if (!j) { fx = ix; fy = iy; }
         const lon = ix / E, lat = iy / E, p = merc(lon, lat);
         a[2 * j] = p[0]; a[2 * j + 1] = p[1];
-        if (j > 0) acc += Math.hypot((lon - plon) * Math.cos(lat * Math.PI / 180) * 111320, (lat - plat) * 110540);
+        if (j) acc += Math.hypot((lon - plon) * Math.cos(lat * Math.PI / 180) * 111320, (lat - plat) * 110540);
         cum[j] = acc; plon = lon; plat = lat;
         if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
       }
       chaves[i] = fx + "," + fy + "," + ix + "," + iy;
-      segG[i] = a; segCum[i] = cum; segLen[i] = Math.max(acc, 0.5);
+      segG[i] = a; segCum[i] = cum;
       segBox[4 * i] = x0; segBox[4 * i + 1] = y0; segBox[4 * i + 2] = x1; segBox[4 * i + 3] = y1;
       somaLat += fy / E;
     }
     latMed = somaLat / NS;
     grau = new Int32Array(NN);
-    for (let i = 0; i < NS; i++) { grau[segS[i]]++; grau[segE[i]]++; }
-    segDir = new Int8Array(NS); segVl = new Float32Array(NS); segVm = new Float32Array(NS); segVel = new Float32Array(NS);
-    slFrom = new Int32Array(NSL); slTo = new Int32Array(NSL); slW = new Float64Array(NSL); ativoSl = new Uint8Array(NSL);
-    for (let i = 0; i < NS; i++) { slFrom[2 * i] = segS[i]; slTo[2 * i] = segE[i]; slFrom[2 * i + 1] = segE[i]; slTo[2 * i + 1] = segS[i]; }
-    let semente = 12345;
-    const rnd = () => { semente = (semente * 1664525 + 1013904223) >>> 0; return semente / 4294967296; };
-    const usados = new Set();
-    while (fontes.length < Math.min(AMOSTRAS, NN)) { const v = Math.floor(rnd() * NN); if (!usados.has(v)) { usados.add(v); fontes.push(v); } }
+    for (let i = 0; i < NS; i++) if (S.k[i]) { grau[S.s[i]]++; grau[S.e[i]]++; }
+    ov0 = { dir: Int8Array.from(S.d), vl: Float32Array.from(S.vl), vias: new Int8Array(NS), capf: new Float32Array(NS).fill(1) };
+    redeBase = M.prepararRede(D, comp, ov0);
   }
 
-  // ------------------------------------------------------------------ modelo (cenário -> estado efetivo)
-  function estimar(i) {
-    return Math.min(segVt[i], 0.9 * segVl[i]) * (segLg[i] > 0 && segLg[i] < 4 ? 0.85 : 1);
-  }
+  // ------------------------------------------------------------------ cenário -> rede -> afetação
   function aplicarCenario() {
-    segDir.set(segDir0); segVl.set(segVl0); segVm.fill(NaN);
+    ov = { dir: Int8Array.from(ov0.dir), vl: Float32Array.from(ov0.vl), vias: Int8Array.from(ov0.vias), capf: Float32Array.from(ov0.capf) };
     for (const a of alteracoes) {
-      for (let k = 0; k < a.segs.length; k++) {
-        const i = a.segs[k];
-        if (a.tipo === "sentido") segDir[i] = a.valores[k];
-        else if (a.tipo === "limite" || a.tipo === "zona30") { segVl[i] = a.valor; segVm[i] = NaN; }
-        else if (a.tipo === "velocidade") segVm[i] = a.valor;
-      }
+      a.segs.forEach((i, k) => {
+        if (a.tipo === "sentido") ov.dir[i] = a.valores[k];
+        else if (a.tipo === "limite" || a.tipo === "zona30") ov.vl[i] = a.valor;
+        else if (a.tipo === "vias") ov.vias[i] = a.valor;
+        else if (a.tipo === "capacidade") ov.capf[i] = a.valor;
+      });
     }
-    for (let i = 0; i < NS; i++) segVel[i] = isNaN(segVm[i]) ? estimar(i) : segVm[i];
-    for (let i = 0; i < NS; i++) {
-      const d = segDir[i];
-      ativoSl[2 * i] = (d === 0 || d === 1) ? 1 : 0;
-      ativoSl[2 * i + 1] = (d === 0 || d === 2) ? 1 : 0;
-      const t = segLen[i] / (Math.max(segVel[i], 1) / 3.6), semAtraso = segCat[i] === "A";
-      slW[2 * i] = t + (!semAtraso && grau[segE[i]] >= 3 ? atrasoCruz : 0);
-      slW[2 * i + 1] = t + (!semAtraso && grau[segS[i]] >= 3 ? atrasoCruz : 0);
-    }
-    saidas = Array.from({ length: NN }, () => []);
-    for (let k = 0; k < NSL; k++) if (ativoSl[k]) saidas[slFrom[k]].push(k);
+    rede = alteracoes.length ? M.prepararRede(D, comp, ov) : redeBase;
   }
-
-  // carga estrutural (intermediação de Brandes, amostrada) + tempos de viagem
-  function calcular(guardarDist) {
-    const bc = new Float64Array(NSL);
-    const dist = new Float64Array(NN), sigma = new Float64Array(NN), delta = new Float64Array(NN), visto = new Uint8Array(NN);
-    const preds = new Array(NN);
-    const hk = new Float64Array(NSL + NN + 8), hv = new Int32Array(NSL + NN + 8);
-    const dB = guardarDist ? new Float32Array(fontes.length * NN) : null;
-    let somaBase = 0, somaCen = 0, nPares = 0, perdidos = 0, nBase = 0;
-    for (let f = 0; f < fontes.length; f++) {
-      const src = fontes[f];
-      dist.fill(Infinity); sigma.fill(0); visto.fill(0);
-      const pilha = [];
-      let hn = 0, popK = 0;
-      const push = (k, v) => { let i = hn++; while (i > 0) { const p = (i - 1) >> 1; if (hk[p] <= k) break; hk[i] = hk[p]; hv[i] = hv[p]; i = p; } hk[i] = k; hv[i] = v; };
-      const pop = () => {
-        const rv = hv[0]; popK = hk[0]; hn--;
-        if (hn > 0) {
-          const k = hk[hn], v = hv[hn]; let i = 0;
-          for (;;) { let c = 2 * i + 1; if (c >= hn) break; if (c + 1 < hn && hk[c + 1] < hk[c]) c++; if (hk[c] >= k) break; hk[i] = hk[c]; hv[i] = hv[c]; i = c; }
-          hk[i] = k; hv[i] = v;
-        }
-        return rv;
+  function chaveBase() { return periodo + "|" + fatorProcura; }
+  // a afetação corre num Web Worker; se o browser não o permitir (ex.: página aberta como ficheiro
+  // local), corre aqui mesmo, com a página parada uns segundos
+  const pendentes = new Map();
+  function correrAqui(id) {
+    const p = pendentes.get(id); if (!p) return;
+    pendentes.delete(id);
+    setTimeout(() => { try { p.ok(M.afetar(p.r, p.procura, p.opcoes)); } catch (e) { p.falha(e); } }, 30);
+  }
+  function obterWorker() {
+    if (worker !== null) return worker;
+    try {
+      worker = new Worker("js/fluxo-motor.js");
+      worker.onmessage = ev => {
+        const m = ev.data, p = m && pendentes.get(m.id); if (!p) return;
+        if (m.tipo === "progresso") { if (m.id === pedido || p.base) estado(`${p.rotulo}: iteração ${m.it} de ${m.max}…`); return; }
+        pendentes.delete(m.id);
+        if (m.tipo === "resultado") p.ok(m.res); else p.falha(new Error(m.msg));
       };
-      dist[src] = 0; sigma[src] = 1; preds[src] = []; push(0, src);
-      while (hn > 0) {
-        const u = pop(), du = popK;
-        if (visto[u] || du > dist[u]) continue;
-        visto[u] = 1; pilha.push(u);
-        const out = saidas[u];
-        for (let j = 0; j < out.length; j++) {
-          const sl = out[j], v = slTo[sl], nd = du + slW[sl];
-          if (nd < dist[v] - 1e-9) { dist[v] = nd; sigma[v] = sigma[u]; preds[v] = [sl]; push(nd, v); }
-          else if (Math.abs(nd - dist[v]) <= 1e-9 && !visto[v]) { sigma[v] += sigma[u]; preds[v].push(sl); }
-        }
-      }
-      for (const w of pilha) delta[w] = 0;
-      for (let i = pilha.length - 1; i >= 0; i--) {
-        const w = pilha[i];
-        if (w === src) continue;
-        const pw = preds[w];
-        for (let j = 0; j < pw.length; j++) {
-          const sl = pw[j], u = slFrom[sl], c = sigma[u] / sigma[w] * (1 + delta[w]);
-          bc[sl] += c; delta[u] += c;
-        }
-      }
-      // tempos de viagem
-      const off = f * NN;
-      for (let v = 0; v < NN; v++) {
-        if (v === src) continue;
-        if (dB) { dB[off + v] = dist[v]; if (isFinite(dist[v])) { somaBase += dist[v]; nBase++; } }
-        else if (distBase) {
-          const b = distBase[off + v];
-          if (!isFinite(b)) continue;
-          if (isFinite(dist[v])) { somaBase += b; somaCen += dist[v]; nPares++; } else perdidos++;
-        }
-      }
-    }
-    return { bc, dB, somaBase, somaCen, nPares, perdidos, nBase };
+      worker.onerror = ev => {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        worker = false;
+        for (const id of [...pendentes.keys()]) correrAqui(id);
+      };
+    } catch (e) { worker = false; }
+    return worker;
   }
-
-  function intensidade(b) { return b <= 0 ? 0 : Math.min(1, Math.log1p(LOGK * b / bMax) / Math.log1p(LOGK)); }
-  function percentil(b) {
-    if (!percBase || b <= 0) return 0;
-    let lo = 0, hi = percBase.length;
-    while (lo < hi) { const m = (lo + hi) >> 1; if (percBase[m] < b) lo = m + 1; else hi = m; }
-    return Math.round(100 * lo / percBase.length);
+  function pedirAfetacao(r, rotulo, ehBase) {
+    const procura = M.prepararProcura(D, periodo, fatorProcura);
+    const opcoes = { maxIt: 30, gap: 0.004 };
+    if (!ehBase && base) opcoes.tempoInicial = base.tempo;
+    const id = ++pedido;
+    return new Promise((ok, falha) => {
+      pendentes.set(id, { r, procura, opcoes, rotulo, base: ehBase, ok: res => ok({ id, res }), falha });
+      const w = obterWorker();
+      if (w) {
+        const dados = { N: r.N, from: r.from, to: r.to, ativo: r.ativo, tLivre: r.tLivre, tFixo: r.tFixo, cap: r.cap, alfa: r.alfa, beta: r.beta };
+        w.postMessage({ tipo: "afetar", id, rede: dados, procura, opcoes });
+        estado(`${rotulo}…`);
+      } else {
+        estado(`${rotulo}… (alguns segundos)`);
+        correrAqui(id);
+      }
+    });
   }
-  function rotuloCarga(p) { return p >= 90 ? "muito alta" : p >= 70 ? "alta" : p >= 40 ? "média" : p >= 15 ? "baixa" : "muito baixa"; }
-  function difRel(sl) { const a = bcBase[sl], b = bcAtual[sl]; return Math.max(-1, Math.min(1, (b - a) / (a + 0.01 * bMax))); }
-
-  function arrancar() {
-    estado("A calcular a rede (" + fmt(NS) + " troços)…");
-    setTimeout(() => {
-      aplicarCenario();
-      const r = calcular(true);
-      bcBase = r.bc; bcAtual = bcBase; distBase = r.dB;
-      bMax = 0; const vals = [];
-      for (let k = 0; k < NSL; k++) if (ativoSl[k]) { if (bcBase[k] > bMax) bMax = bcBase[k]; if (bcBase[k] > 0) vals.push(bcBase[k]); }
-      bMax = bMax || 1; vals.sort((a, b) => a - b); percBase = Float64Array.from(vals);
-      indic = { base: r.nBase ? r.somaBase / r.nBase : 0 };
-      estado("");
-      legenda(); renderCenario();
-      if (ativo) { aposMover(); arrancarAnimacao(); }
-      window.__fluxoPronto = true;
-    }, 30);
-  }
-  function recalcular() {
-    clearTimeout(recalcPend);
-    estado("A recalcular a rede…");
-    recalcPend = setTimeout(() => {
-      const t0 = performance.now();
-      aplicarCenario();
+  let pedidoBase = 0;
+  async function recalcular(baseTambem) {
+    if (fase !== "pronto") return;
+    aplicarCenario();
+    try {
+      const k = chaveBase();
+      if (!cacheBase[k]) {
+        const meu = ++pedidoBase;
+        const { res } = await pedirAfetacao(redeBase, "A calcular a situação atual", true);
+        if (meu !== pedidoBase) return;
+        cacheBase[k] = res;
+      }
+      base = cacheBase[k];
       if (alteracoes.length) {
-        const r = calcular(false);
-        bcAtual = r.bc;
-        indic = { base: indic.base, compBase: r.nPares ? r.somaBase / r.nPares : 0, compCen: r.nPares ? r.somaCen / r.nPares : 0,
-          perdidos: r.perdidos, pares: r.nPares + r.perdidos };
-      } else { bcAtual = bcBase; indic = { base: indic.base }; }
-      const temCen = alteracoes.length > 0, btDif = raiz.querySelector('#fx-modo button[data-m="dif"]');
-      btDif.disabled = !temCen; btDif.title = temCen ? "" : "Disponível depois de simulares uma alteração";
-      if (temCen && !recalcular.jaMostrou) { recalcular.jaMostrou = true; definirModo("dif"); }
-      if (!temCen) { recalcular.jaMostrou = false; if (modo === "dif") definirModo("velocidade"); }
-      construirTabela(); desenharRede(); desenharSelecao(); renderSelecao(); renderCenario();
-      if (temCen) aviso("Cenário recalculado em " + fmt(performance.now() - t0) + " ms."); else estado("");
-    }, 20);
+        const t0 = performance.now();
+        const { id, res } = await pedirAfetacao(rede, "A recalcular o cenário");
+        if (id !== pedido) return;
+        atual = res;
+        aviso(`Cenário recalculado em ${fmt((performance.now() - t0) / 1000, 1)} s (${res.iteracoes} iterações).`);
+      } else {
+        atual = base; estado("");
+      }
+    } catch (e) {
+      estado("Não foi possível calcular a simulação. Recarrega a página e tenta de novo.", true);
+      return;
+    }
+    const temCen = alteracoes.length > 0, btDif = raiz.querySelector('#fx-modo button[data-m="dif"]');
+    btDif.disabled = !temCen; btDif.title = temCen ? "" : "Disponível depois de simulares uma alteração";
+    if (temCen && !recalcular.jaMostrou) { recalcular.jaMostrou = true; definirModo("dif", true); }
+    if (!temCen) { recalcular.jaMostrou = false; if (modo === "dif") definirModo("nivel", true); }
+    construirSaidas(); construirTabela(); desenharRede(); desenharSelecao();
+    renderRede(); renderSelecao(); renderCenario(); legenda();
+    if (ativo) { if (!raf) arrancarAnimacao(); else for (let p = 0; p < nPart; p++) nascer(p); }
+    window.__fluxoPronto = true;
+  }
+  function mudarPeriodo(p) {
+    if (p === periodo) return;
+    periodo = p;
+    raiz.querySelectorAll("#fx-periodo button").forEach(b => b.setAttribute("aria-pressed", b.dataset.p === p));
+    $("fx-procura-txt").textContent = textoProcura(fatorProcura);
+    recalcular(true);
   }
 
-  // ------------------------------------------------------------------ mapa: camadas e vista
+  // valores derivados por troço dirigido
+  function fluxoSl(k, res) { return (res || atual).fluxo[k]; }
+  function vcSl(k, r, res) { r = r || rede; return r.ativo[k] ? fluxoSl(k, res) / r.cap[k] : 0; }
+  function velSl(k, r, res) {                     // km/h a circular (sem o tempo parado no cruzamento)
+    r = r || rede; res = res || atual;
+    if (!r.ativo[k]) return 0;
+    const t = res.tempo[k] - r.tFixo[k];
+    return t > 0 ? comp[k >> 1] / t * 3.6 : r.vLivre[k >> 1];
+  }
+  function indicadores(r, res) {
+    const km = [0, 0, 0, 0]; let vht = 0, vkt = 0;
+    for (let k = 0; k < NSL; k++) {
+      if (!r.ativo[k]) continue;
+      const L = comp[k >> 1], v = res.fluxo[k];
+      km[nivelDe(v / r.cap[k])] += L / 1000;
+      vht += v * res.tempo[k] / 3600; vkt += v * L / 1000;
+    }
+    return { km, vht, vkt, vel: vht > 0 ? vkt / vht : 0, tempo: res.tempoMedio / 60, semCaminho: res.semCaminho, total: res.total };
+  }
+
+  // ------------------------------------------------------------------ mapa
   function criarCamadas() {
     const cont = map.getContainer();
     const mk = cls => { const c = document.createElement("canvas"); c.className = "fx-camada " + cls; cont.appendChild(c); return c; };
@@ -428,46 +447,54 @@ window.FluxoTransito = (function () {
   // ------------------------------------------------------------------ cores
   function hex(h) { return [parseInt(h.substr(1, 2), 16), parseInt(h.substr(3, 2), 16), parseInt(h.substr(5, 2), 16)]; }
   function mistura(a, b, f) { const A = hex(a), B = hex(b); return `rgb(${Math.round(A[0] + (B[0] - A[0]) * f)},${Math.round(A[1] + (B[1] - A[1]) * f)},${Math.round(A[2] + (B[2] - A[2]) * f)})`; }
-  function corCarga(i) {
-    const n = RAMPA_CARGA.length - 1, x = Math.max(0, Math.min(0.9999, i)) * n, k = Math.floor(x);
-    return mistura(RAMPA_CARGA[k], RAMPA_CARGA[k + 1], x - k);
+  function rampa(R, v) {
+    if (v <= R[0][0]) return R[0][1];
+    for (let k = 1; k < R.length; k++) if (v <= R[k][0]) return mistura(R[k - 1][1], R[k][1], (v - R[k - 1][0]) / (R[k][0] - R[k - 1][0]));
+    return R[R.length - 1][1];
   }
-  function corVel(v) {
-    if (v <= RAMPA_VEL[0][0]) return RAMPA_VEL[0][1];
-    for (let k = 1; k < RAMPA_VEL.length; k++) if (v <= RAMPA_VEL[k][0]) {
-      const [a, ca] = RAMPA_VEL[k - 1], [b, cb] = RAMPA_VEL[k];
-      return mistura(ca, cb, (v - a) / (b - a));
-    }
-    return RAMPA_VEL[RAMPA_VEL.length - 1][1];
-  }
+  function difFluxo(k) { return atual.fluxo[k] - (redeBase.ativo[k] ? base.fluxo[k] : 0); }
   function corDif(d) {
-    if (d > 0.15) return d > 0.6 ? "#ff2d55" : d > 0.35 ? "#fb923c" : "#facc15";
-    if (d < -0.15) return d < -0.6 ? "#3b82f6" : d < -0.35 ? "#60a5fa" : "#93c5fd";
-    return "#6b7280";
+    const a = Math.abs(d);
+    if (a < 30) return "#6b7280";
+    if (d > 0) return a > 300 ? "#c026d3" : a > 120 ? "#ef4444" : "#f59e0b";
+    return a > 300 ? "#1d4ed8" : a > 120 ? "#3b82f6" : "#93c5fd";
   }
-  const VEL_MAX_BIN = 110;
-  function binSlot(sl) {
-    if (modo === "sentido") return segDir[sl >> 1] === 0 ? 0 : 1;
-    if (modo === "dif") return Math.max(0, Math.min(NBINS - 1, Math.round((difRel(sl) + 1) / 2 * (NBINS - 1))));
-    if (modo === "carga") return Math.max(0, Math.min(NBINS - 1, Math.floor(intensidade(bcAtual[sl]) * NBINS)));
-    return Math.max(0, Math.min(NBINS - 1, Math.floor(Math.min(segVel[sl >> 1], VEL_MAX_BIN) / VEL_MAX_BIN * NBINS)));
+  // as partículas agrupam-se por cor (NBINS caixas) para desenhar depressa
+  function binSlot(k) {
+    if (modo === "sentido") return ov.dir[k >> 1] === 0 ? 0 : 1;
+    if (modo === "nivel") return nivelDe(vcSl(k));
+    if (modo === "fluxo") return Math.min(NBINS - 1, Math.floor(Math.min(fluxoSl(k), 1800) / 1800 * NBINS));
+    if (modo === "velocidade") return Math.min(NBINS - 1, Math.floor(Math.min(velSl(k), 100) / 100 * NBINS));
+    if (modo === "dif") { const d = Math.max(-600, Math.min(600, difFluxo(k))); return Math.round((d + 600) / 1200 * (NBINS - 1)); }
+    return 0;
   }
   function corBin(b) {
     if (modo === "sentido") return b === 0 ? COR_DUPLO : COR_UNICO;
-    if (modo === "dif") return corDif(b / (NBINS - 1) * 2 - 1);
-    if (modo === "carga") return corCarga((b + 0.5) / NBINS);
-    return corVel((b + 0.5) / NBINS * VEL_MAX_BIN);
+    if (modo === "nivel") return NIVEIS[b].cor;
+    if (modo === "fluxo") return rampa(RAMPA_FLUXO, (b + 0.5) / NBINS * 1800);
+    if (modo === "velocidade") return rampa(RAMPA_VEL, (b + 0.5) / NBINS * 100);
+    if (modo === "dif") return corDif(b / (NBINS - 1) * 1200 - 600);
+    return "#ffffff";
+  }
+  function slotPrincipal(i) {          // o sentido com mais trânsito (para colorir a linha do troço)
+    const a = rede.ativo[2 * i] ? 2 * i : -1, b = rede.ativo[2 * i + 1] ? 2 * i + 1 : -1;
+    if (a < 0) return b; if (b < 0) return a;
+    if (modo === "dif") return Math.abs(difFluxo(b)) > Math.abs(difFluxo(a)) ? b : a;
+    if (modo === "velocidade") return velSl(b) < velSl(a) ? b : a;
+    return vcSl(b) > vcSl(a) ? b : a;
   }
   function corSegmento(i) {
-    const d = segDir[i];
-    if (d === 3) return "#9ca3af";
-    const a = ativoSl[2 * i] ? 2 * i : -1, b = ativoSl[2 * i + 1] ? 2 * i + 1 : -1;
-    let sl = a;
-    if (b >= 0 && (a < 0 || (modo === "dif" ? Math.abs(difRel(b)) > Math.abs(difRel(a)) : bcAtual[b] > bcAtual[a]))) sl = b;
-    if (modo === "sentido") return d === 0 ? COR_DUPLO : COR_UNICO;
-    if (modo === "dif") return corDif(difRel(sl));
-    if (modo === "carga") return corCarga(intensidade(bcAtual[sl]));
-    return corVel(segVel[i]);
+    if (modo === "peoes") return PED_COR[S.pd[i]];
+    if (!S.k[i]) return null;
+    if (ov.dir[i] === 3) return "#9ca3af";
+    const k = slotPrincipal(i);
+    if (k < 0) return null;
+    if (modo === "sentido") return ov.dir[i] === 0 ? COR_DUPLO : COR_UNICO;
+    if (modo === "nivel") return NIVEIS[nivelDe(vcSl(k))].cor;
+    if (modo === "fluxo") return rampa(RAMPA_FLUXO, fluxoSl(k));
+    if (modo === "velocidade") return rampa(RAMPA_VEL, velSl(k));
+    if (modo === "dif") return corDif(difFluxo(k));
+    return "#888";
   }
 
   // ------------------------------------------------------------------ desenho da rede
@@ -478,16 +505,26 @@ window.FluxoTransito = (function () {
   function desenharRede() {
     if (!ctxRede) return;
     ctxRede.clearRect(0, 0, W, H);
-    if (!mostrarRede || fase !== "pronto" || !bcAtual) return;
+    if (!mostrarRede || fase !== "pronto" || !atual) return;
     const fz = fatorZoom();
     ctxRede.lineCap = "round"; ctxRede.lineJoin = "round";
+    const fluxoLargura = modo === "nivel" || modo === "fluxo" || modo === "dif";
     for (let i = 0; i < NS; i++) {
       if (!visivel(i, 20)) continue;
-      const fechado = segDir[i] === 3;
-      ctxRede.setLineDash(fechado ? [4, 4] : []);
-      ctxRede.globalAlpha = fechado ? 0.55 : (modo === "dif" ? 0.42 : 0.3);
-      ctxRede.strokeStyle = corSegmento(i);
-      ctxRede.lineWidth = LARG[segCat[i]] * fz * (modo === "dif" ? 1.6 : 1.2);
+      const cor = corSegmento(i);
+      if (!cor) continue;
+      const fechado = S.k[i] && ov.dir[i] === 3;
+      ctxRede.setLineDash(fechado ? [4, 4] : modo === "peoes" && S.pd[i] === 3 ? [2, 3] : []);
+      let lw = LARG[S.c[i]] * fz;
+      if (modo === "peoes") { ctxRede.globalAlpha = 0.85; lw = (S.pd[i] === 1 ? 2.4 : 2) * fz; }
+      else {
+        ctxRede.globalAlpha = fechado ? 0.55 : modo === "dif" ? 0.5 : 0.36;
+        if (fluxoLargura && S.k[i] && !fechado) {
+          let v = 0; for (const k of [2 * i, 2 * i + 1]) if (rede.ativo[k]) v = Math.max(v, modo === "dif" ? Math.abs(difFluxo(k)) : fluxoSl(k));
+          lw = (0.8 + Math.min(v / 220, 6)) * fz;
+        }
+      }
+      ctxRede.strokeStyle = cor; ctxRede.lineWidth = lw;
       tracar(ctxRede, i); ctxRede.stroke();
     }
     ctxRede.setLineDash([]); ctxRede.globalAlpha = 1;
@@ -497,15 +534,20 @@ window.FluxoTransito = (function () {
   const pSl = new Int32Array(MAX_PART), pPos = new Float64Array(MAX_PART), pIdade = new Float32Array(MAX_PART), pVida = new Float32Array(MAX_PART);
   const pX = new Float32Array(MAX_PART), pY = new Float32Array(MAX_PART), pTem = new Uint8Array(MAX_PART);
   let tabela = null, tabelaSl = null, tabelaSoma = 0;
+  function construirSaidas() {
+    saidas = Array.from({ length: NN }, () => []);
+    for (let k = 0; k < NSL; k++) if (rede.ativo[k]) saidas[rede.from[k]].push(k);
+  }
   function construirTabela() {
-    if (fase !== "pronto" || !bcAtual) return;
+    if (fase !== "pronto" || !atual) return;
     const sls = [], acc = []; let s = 0;
     for (let i = 0; i < NS; i++) {
-      if (!visivel(i, 60)) continue;
-      for (let k = 0; k < 2; k++) {
-        const sl = 2 * i + k; if (!ativoSl[sl]) continue;
-        s += Math.min(segLen[i], 400) * (0.06 + Math.pow(intensidade(bcAtual[sl]), 1.6));
-        sls.push(sl); acc.push(s);
+      if (!S.k[i] || !visivel(i, 60)) continue;
+      for (const k of [2 * i, 2 * i + 1]) {
+        if (!rede.ativo[k]) continue;
+        const v = fluxoSl(k);
+        if (v < 1) continue;
+        s += Math.min(comp[i], 400) * v; sls.push(k); acc.push(s);
       }
     }
     tabelaSl = Int32Array.from(sls); tabela = Float64Array.from(acc); tabelaSoma = s;
@@ -514,15 +556,15 @@ window.FluxoTransito = (function () {
     if (!tabela || !tabela.length) { pSl[p] = -1; return; }
     const r = Math.random() * tabelaSoma; let lo = 0, hi = tabela.length - 1;
     while (lo < hi) { const m = (lo + hi) >> 1; if (tabela[m] < r) lo = m + 1; else hi = m; }
-    const sl = tabelaSl[lo];
-    pSl[p] = sl; pPos[p] = Math.random() * segLen[sl >> 1]; pIdade[p] = 0; pVida[p] = 3 + Math.random() * 7; pTem[p] = 0;
+    const k = tabelaSl[lo];
+    pSl[p] = k; pPos[p] = Math.random() * comp[k >> 1]; pIdade[p] = 0; pVida[p] = 3 + Math.random() * 7; pTem[p] = 0;
   }
-  function seguinte(sl) {
-    const out = saidas[slTo[sl]], seg = sl >> 1;
+  function seguinte(k) {
+    const out = saidas[rede.to[k]], seg = k >> 1;
     if (!out || !out.length) return -1;
     let soma = 0; const pesos = [];
     for (let j = 0; j < out.length; j++) {
-      const c = out[j], w = (c >> 1) === seg ? (out.length === 1 ? 0.02 : 0) : 0.03 + Math.pow(intensidade(bcAtual[c]), 2);
+      const c = out[j], w = (c >> 1) === seg ? 0 : fluxoSl(c) + 0.5;
       pesos.push(w); soma += w;
     }
     if (soma <= 0) return -1;
@@ -531,14 +573,15 @@ window.FluxoTransito = (function () {
     return out[out.length - 1];
   }
   const PT = [0, 0];
-  function posicao(sl, pos) {
-    const seg = sl >> 1, fwd = (sl & 1) === 0, g = segG[seg], cum = segCum[seg], d = fwd ? pos : segLen[seg] - pos;
+  function posicao(k, pos) {
+    const seg = k >> 1, fwd = (k & 1) === 0, g = segG[seg], cum = segCum[seg];
+    const d = (fwd ? pos : comp[seg] - pos) * (cum[cum.length - 1] / comp[seg] || 1);
     let lo = 0, hi = cum.length - 1;
     while (lo < hi - 1) { const m = (lo + hi) >> 1; if (cum[m] <= d) lo = m; else hi = m; }
     const f = Math.max(0, Math.min(1, (d - cum[lo]) / ((cum[hi] - cum[lo]) || 1)));
     const ax = px(g[2 * lo]), ay = py(g[2 * lo + 1]), bx = px(g[2 * hi]), by = py(g[2 * hi + 1]);
     let x = ax + (bx - ax) * f, y = ay + (by - ay) * f;
-    if (segDir[seg] === 0 && zoomAtual >= 14) {           // duplo sentido: circula pela direita
+    if (ov.dir[seg] === 0 && zoomAtual >= 14) {           // duplo sentido: circula pela direita
       let dx = bx - ax, dy = by - ay; const n = Math.hypot(dx, dy) || 1;
       if (!fwd) { dx = -dx; dy = -dy; }
       const o = Math.min(4, 1.2 + (zoomAtual - 14) * 0.9);
@@ -548,28 +591,29 @@ window.FluxoTransito = (function () {
   }
   const bins = Array.from({ length: NBINS }, () => []);
   function arrancarAnimacao() {
-    if (raf || !ativo || fase !== "pronto") return;
+    if (raf || !ativo || fase !== "pronto" || !atual) return;
     for (let p = 0; p < MAX_PART; p++) nascer(p);
     ultimo = performance.now(); raf = requestAnimationFrame(quadro);
   }
   function quadro(agora) {
     raf = ativo ? requestAnimationFrame(quadro) : 0;
     const dt = Math.min(0.05, (agora - ultimo) / 1000); ultimo = agora;
-    if (emMovimento || pausado || !bcAtual) return;
+    if (emMovimento || pausado || !atual) return;
     ctxPart.save(); ctxPart.setTransform(1, 0, 0, 1, 0, 0);
     ctxPart.globalCompositeOperation = "destination-in"; ctxPart.fillStyle = "rgba(0,0,0," + rasto + ")";
     ctxPart.fillRect(0, 0, cvPart.width, cvPart.height); ctxPart.restore();
     ctxPart.globalCompositeOperation = "source-over";
+    if (modo === "peoes") return;
     for (let b = 0; b < NBINS; b++) bins[b].length = 0;
     const passo = mpp * velPx * dt;
     for (let p = 0; p < nPart; p++) {
-      if (pSl[p] < 0 || !ativoSl[pSl[p]]) { nascer(p); continue; }
+      if (pSl[p] < 0 || !rede.ativo[pSl[p]]) { nascer(p); continue; }
       pIdade[p] += dt;
       if (pIdade[p] > pVida[p]) { nascer(p); continue; }
-      pPos[p] += passo * (segVel[pSl[p] >> 1] / 40);
+      pPos[p] += passo * (Math.max(velSl(pSl[p]), 2) / 40);
       let morreu = false;
-      while (pPos[p] > segLen[pSl[p] >> 1]) {
-        const resto = pPos[p] - segLen[pSl[p] >> 1], nx = seguinte(pSl[p]);
+      while (pPos[p] > comp[pSl[p] >> 1]) {
+        const resto = pPos[p] - comp[pSl[p] >> 1], nx = seguinte(pSl[p]);
         if (nx < 0) { nascer(p); morreu = true; break; }
         pSl[p] = nx; pPos[p] = resto;
       }
@@ -587,8 +631,7 @@ window.FluxoTransito = (function () {
       const arr = bins[b]; if (!arr.length) continue;
       ctxPart.strokeStyle = corBin(b);
       let lw = 1.7;
-      if (modo === "carga") lw = 1.2 + (b / NBINS) * 1.3;
-      else if (modo === "dif") lw = Math.abs(b / (NBINS - 1) * 2 - 1) <= 0.15 ? 1.0 : 2.1;   // o que não muda fica discreto
+      if (modo === "dif") lw = Math.abs(b / (NBINS - 1) * 1200 - 600) < 30 ? 1.0 : 2.1;
       ctxPart.lineWidth = lw * fz;
       ctxPart.beginPath();
       for (let k = 0; k < arr.length; k += 4) { ctxPart.moveTo(arr[k], arr[k + 1]); ctxPart.lineTo(arr[k + 2], arr[k + 3]); }
@@ -607,23 +650,21 @@ window.FluxoTransito = (function () {
 
   // ------------------------------------------------------------------ seleção
   function ruaDe(i) {
-    const nome = segNome[i];
+    const nome = S.n[i], carro = S.k[i];
     const ori = new Map([[i, 1]]);
-    if (!nomes[nome]) return { segs: [i], orient: [1] };
+    if (!nomes[nome] || !carro) return { segs: [i], orient: [1] };
     const porNo = new Map();
-    for (let j = 0; j < NS; j++) if (segNome[j] === nome) {
-      for (const n of [segS[j], segE[j]]) { if (!porNo.has(n)) porNo.set(n, []); porNo.get(n).push(j); }
+    for (let j = 0; j < NS; j++) if (S.n[j] === nome && S.k[j]) {
+      for (const n of [S.s[j], S.e[j]]) { if (!porNo.has(n)) porNo.set(n, []); porNo.get(n).push(j); }
     }
     const fila = [i];
     while (fila.length) {
       const a = fila.shift(), o = ori.get(a);
-      const fim = o > 0 ? segE[a] : segS[a], ini = o > 0 ? segS[a] : segE[a];
+      const fim = o > 0 ? S.e[a] : S.s[a], ini = o > 0 ? S.s[a] : S.e[a];
       for (const [n, depois] of [[fim, true], [ini, false]]) {
         for (const b of porNo.get(n) || []) {
           if (ori.has(b)) continue;
-          // continuação: começa onde a anterior acaba; antecessora: acaba onde a anterior começa
-          const ob = depois ? (segS[b] === n ? 1 : -1) : (segE[b] === n ? 1 : -1);
-          ori.set(b, ob); fila.push(b);
+          ori.set(b, depois ? (S.s[b] === n ? 1 : -1) : (S.e[b] === n ? 1 : -1)); fila.push(b);
         }
       }
     }
@@ -632,41 +673,66 @@ window.FluxoTransito = (function () {
   function selecionar(i, ambito) {
     if (i < 0) { sel = null; desenharSelecao(); renderSelecao(); return; }
     const amb = ambito || (sel ? sel.ambito : "rua");
-    const r = amb === "rua" ? ruaDe(i) : { segs: [i], orient: [1] };
-    sel = { segs: r.segs, orient: r.orient, base: i, ambito: amb, nTrocosRua: amb === "rua" ? r.segs.length : ruaDe(i).segs.length };
+    const rua = ruaDe(i);
+    const r = amb === "rua" ? rua : { segs: [i], orient: [1] };
+    sel = { segs: r.segs, orient: r.orient, base: i, ambito: amb, nRua: rua.segs.length };
     desenharSelecao(); renderSelecao();
     const bloco = $("fx-sel"); if (bloco && bloco.scrollIntoView && raiz.scrollHeight > raiz.clientHeight) bloco.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
+  function m1(v) { return v >= 0 ? fmt(v, 1) + " m" : "—"; }
   function renderSelecao() {
     if (!raiz) return;
     $("fx-sel-vazio").hidden = !!sel; $("fx-sel-corpo").hidden = !sel;
-    if (!sel || fase !== "pronto") return;
-    const s = sel.segs, i0 = sel.base;
-    $("fx-sel-nome").textContent = nomes[segNome[i0]] || "Rua sem nome";
-    let comp = 0; for (const i of s) comp += segLen[i];
-    $("fx-sel-meta").textContent = `${NOME_CAT[segCat[i0]]} · ${s.length === 1 ? "1 troço" : fmt(s.length) + " troços"} · ${comp >= 1000 ? fmt(comp / 1000, 1) + " km" : fmt(comp) + " m"}`;
+    if (!sel || fase !== "pronto" || !atual) return;
+    const s = sel.segs, i0 = sel.base, carro = !!S.k[i0];
+    $("fx-sel-nome").textContent = nomes[S.n[i0]] || "Rua sem nome";
+    let L = 0; for (const i of s) L += comp[i];
+    $("fx-sel-meta").textContent = `${carro ? NOME_CAT[S.c[i0]] : "Via pedonal"} · ${s.length === 1 ? "1 troço" : fmt(s.length) + " troços"} · ${L >= 1000 ? fmt(L / 1000, 1) + " km" : fmt(L) + " m"}`;
+    // números do troço clicado, nos dois sentidos
+    const tiles = [];
+    if (carro) {
+      const o = 2 * i0, c = 2 * i0 + 1;
+      const fl = k => rede.ativo[k] ? fmt(Math.round(fluxoSl(k) / 10) * 10) : "—";
+      const vcMax = Math.max(vcSl(o), vcSl(c)), nv = NIVEIS[nivelDe(vcMax)];
+      const kp = rede.ativo[o] && (!rede.ativo[c] || vcSl(o) >= vcSl(c)) ? o : c;
+      const fechada = ov.dir[i0] === 3;
+      tiles.push(["Fluxo →", fl(o) + (rede.ativo[o] ? " v/h" : "")], ["Fluxo ←", fl(c) + (rede.ativo[c] ? " v/h" : "")]);
+      tiles.push(["Nível", fechada ? "Fechada" : `<span class="fx-pt" style="background:${nv.cor}"></span>${nv.nome.replace(" (saturado)", "")} <small>${fmt(vcMax * 100)}%</small>`]);
+      tiles.push(["Velocidade", fechada ? "—" : `${fmt(velSl(kp))} km/h <small>livre ${fmt(rede.vLivre[i0])}</small>`]);
+      tiles.push(["Capacidade", fechada ? "—" : fmt(Math.round(rede.capSeg[i0] / 10) * 10) + " v/h"], ["Vias por sentido", fechada ? "—" : String(rede.vias[i0])]);
+    }
+    $("fx-tiles").innerHTML = tiles.map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
+    $("fx-tiles").hidden = !carro;
+    // como é a rua (do troço clicado)
+    const lados = [S.fe[i0] >= 0 ? S.fe[i0] - S.w[i0] / 2 : -1, S.fd[i0] >= 0 ? S.fd[i0] - S.w[i0] / 2 : -1];
+    const fachada = S.fe[i0] >= 0 && S.fd[i0] >= 0 ? S.fe[i0] + S.fd[i0] : -1;
+    const ped = D.pedonal_classes[S.pd[i0]];
+    const linhas = [
+      ["Faixa de rodagem", carro ? `${fmt(S.w[i0], 1)} m${S.we[i0] ? " (estimada)" : ""}` : "—"],
+      ["Entre fachadas", fachada >= 0 ? m1(fachada) : "sem fachada dos dois lados"],
+      ["Espaço lateral", `${m1(lados[0])} esq. · ${m1(lados[1])} dir.`],
+      ["Passeio", `<span class="fx-pt" style="background:${PED_COR[S.pd[i0]]}"></span>${ped}`],
+      ["Inclinação", S.i[i0] >= 0 ? `${fmt(S.i[i0], 1)}% média · ${fmt(S.im[i0], 1)}% no pior trecho` : "sem terreno (ou ponte)"],
+      ["Pavimento", PAV[S.pv[i0]]],
+    ];
+    if (S.dc && S.dc[i0]) linhas.push(["Atenção", "sentido corrigido (vinha trocado nos dados)"]);
+    $("fx-ficha").innerHTML = linhas.map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
+    $("fx-controlos").hidden = !carro;
+    if (!carro) return;
     raiz.querySelectorAll("#fx-ambito button").forEach(b => {
       b.setAttribute("aria-pressed", b.dataset.a === sel.ambito);
-      if (b.dataset.a === "rua") b.textContent = `Toda a rua (${sel.nTrocosRua})`;
+      if (b.dataset.a === "rua") b.textContent = `Toda a rua (${sel.nRua})`;
     });
-    // sentido relativo às setas
-    const rel = s.map((i, k) => { const d = segDir[i]; return d === 0 || d === 3 ? d : ((d === 1) === (sel.orient[k] > 0) ? 1 : 2); });
+    const rel = s.map((i, k) => { const d = ov.dir[i]; return d === 0 || d === 3 ? d : ((d === 1) === (sel.orient[k] > 0) ? 1 : 2); });
     const iguais = rel.every(v => v === rel[0]);
-    const nomeSent = { 0: "Duplo", 1: "Único →", 2: "Único ←", 3: "Fechada" };
-    $("fx-t-sent").textContent = iguais ? nomeSent[rel[0]] : "Misto";
     raiz.querySelectorAll("#fx-sentidos button").forEach(b => b.setAttribute("aria-pressed", iguais && +b.dataset.d === rel[0]));
-    const lims = [...new Set(s.map(i => segVl[i]))].sort((a, b) => a - b);
-    $("fx-t-lim").textContent = lims.length === 1 ? fmt(lims[0]) + " km/h" : fmt(lims[0]) + "–" + fmt(lims[lims.length - 1]) + " km/h";
+    const lims = [...new Set(s.map(i => ov.vl[i]))];
     raiz.querySelectorAll("#fx-limites button").forEach(b => b.setAttribute("aria-pressed", lims.length === 1 && +b.dataset.v === lims[0]));
-    let sv = 0; for (const i of s) sv += segVel[i] * segLen[i];
-    const vm = Math.round(sv / comp);
-    $("fx-t-vel").textContent = fmt(vm) + " km/h";
-    $("fx-vm").value = vm; $("fx-vm-val").textContent = fmt(vm) + " km/h";
-    let b = 0; for (const i of s) for (const sl of [2 * i, 2 * i + 1]) if (ativoSl[sl] && bcAtual) b = Math.max(b, bcAtual[sl]);
-    const fechada = s.every(i => segDir[i] === 3);
-    $("fx-t-carga").textContent = fechada ? "—" : rotuloCarga(percentil(b));
-    const alterada = s.some(i => alteracoes.some(a => a.segs.includes(i)));
-    $("fx-sel-repor").disabled = !alterada;
+    const vias = [...new Set(s.map(i => ov.vias[i]))];
+    raiz.querySelectorAll("#fx-vias button").forEach(b => b.setAttribute("aria-pressed", vias.length === 1 && +b.dataset.v === vias[0]));
+    const capf = [...new Set(s.map(i => Math.round(ov.capf[i] * 100)))];
+    raiz.querySelectorAll("#fx-capf button").forEach(b => b.setAttribute("aria-pressed", capf.length === 1 && b.dataset.v === String(capf[0])));
+    $("fx-sel-repor").disabled = !s.some(i => alteracoes.some(a => a.segs.includes(i)));
   }
   function seta(ctx, x, y, ang, t) {
     ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
@@ -675,34 +741,26 @@ window.FluxoTransito = (function () {
   function desenharSelecao() {
     if (!ctxSel) return;
     ctxSel.clearRect(0, 0, W, H);
-    if (fase !== "pronto") return;
+    if (fase !== "pronto" || !ov) return;
     const fz = fatorZoom();
     ctxSel.lineCap = "round"; ctxSel.lineJoin = "round";
-    // troços alterados no cenário
     const alt = new Set(); for (const a of alteracoes) for (const i of a.segs) alt.add(i);
     ctxSel.setLineDash([6, 5]); ctxSel.strokeStyle = COR_ALTERADO; ctxSel.lineWidth = 4.5 * fz;
     for (const i of alt) if (visivel(i, 20)) { tracar(ctxSel, i); ctxSel.stroke(); }
     ctxSel.setLineDash([]);
-    // zonas 30 do cenário
     for (const a of alteracoes) if (a.tipo === "zona30" && a.poligono) poligono(a.poligono, "rgba(232,121,249,.10)", "rgba(232,121,249,.7)", [5, 5]);
-    // seleção com setas de orientação
     if (sel) {
       ctxSel.strokeStyle = "rgba(255,255,255,.92)"; ctxSel.lineWidth = 7 * fz;
       for (const i of sel.segs) if (visivel(i, 20)) { tracar(ctxSel, i); ctxSel.stroke(); }
       ctxSel.strokeStyle = "#0B0E1A"; ctxSel.lineWidth = 2;
       sel.segs.forEach((i, k) => {
-        if (!visivel(i, 20)) return;
+        if (!visivel(i, 20) || !S.k[i]) return;
         const g = segG[i], n = g.length / 2, o = sel.orient[k];
-        let c = 0, prox = 14;                 // seta a cada 46 px ao longo do troço
+        let c = 0, prox = 14;
         for (let j = 0; j < n - 1; j++) {
           const ax = px(g[2 * j]), ay = py(g[2 * j + 1]), bx = px(g[2 * j + 2]), by = py(g[2 * j + 3]);
-          const L = Math.hypot(bx - ax, by - ay);
-          const ang = Math.atan2(by - ay, bx - ax) + (o > 0 ? 0 : Math.PI);
-          while (L > 0 && prox < c + L) {
-            const f = (prox - c) / L;
-            seta(ctxSel, ax + (bx - ax) * f, ay + (by - ay) * f, ang, 3.2);
-            prox += 46;
-          }
+          const L = Math.hypot(bx - ax, by - ay), ang = Math.atan2(by - ay, bx - ax) + (o > 0 ? 0 : Math.PI);
+          while (L > 0 && prox < c + L) { const f = (prox - c) / L; seta(ctxSel, ax + (bx - ax) * f, ay + (by - ay) * f, ang, 3.2); prox += 46; }
           c += L;
         }
       });
@@ -720,6 +778,7 @@ window.FluxoTransito = (function () {
   function maisProximo(cp) {
     let best = -1, bd = 12;
     for (let i = 0; i < NS; i++) {
+      if (!S.k[i] && modo !== "peoes") continue;
       if (cp.x < px(segBox[4 * i]) - 12 || cp.x > px(segBox[4 * i + 2]) + 12 || cp.y < py(segBox[4 * i + 1]) - 12 || cp.y > py(segBox[4 * i + 3]) + 12) continue;
       const g = segG[i];
       for (let j = 0; j + 3 < g.length; j += 2) {
@@ -734,33 +793,29 @@ window.FluxoTransito = (function () {
 
   // ------------------------------------------------------------------ alterações
   function rotuloSel() {
-    const nome = nomes[segNome[sel.base]] || "Rua sem nome";
-    return sel.ambito === "rua" || sel.segs.length > 1 ? nome : nome + " (1 troço)";
+    const nome = nomes[S.n[sel.base]] || "Rua sem nome";
+    return sel.segs.length > 1 ? nome : nome + " (1 troço)";
   }
   function juntar(a) {
-    // uma nova alteração do mesmo tipo sobre os mesmos troços substitui a anterior
     const k = alteracoes.findIndex(b => b.tipo === a.tipo && b.segs.length === a.segs.length && b.segs.every((v, j) => v === a.segs[j]));
     a.id = ++seqAlt;
     if (k >= 0) alteracoes[k] = a; else alteracoes.push(a);
-    recalcular();
+    recalcular(false);
   }
   function mudarSentido(rel) {
     if (!sel) return;
     const valores = sel.segs.map((i, k) => rel === 0 || rel === 3 ? rel : (rel === 1) === (sel.orient[k] > 0) ? 1 : 2);
-    if (valores.every((v, k) => segDir[sel.segs[k]] === v)) { aviso("Esta rua já está assim. Nada a alterar."); return; }
+    if (valores.every((v, k) => ov.dir[sel.segs[k]] === v)) { aviso("Esta rua já está assim. Nada a alterar."); return; }
     const txt = { 0: "duplo sentido", 1: "sentido único (setas)", 2: "sentido único (contra as setas)", 3: "fechada ao trânsito" }[rel];
     juntar({ tipo: "sentido", segs: sel.segs.slice(), valores, rotulo: `${rotuloSel()} — ${txt}` });
   }
-  function mudarLimite(v) {
+  function mudarValor(tipo, v) {
     if (!sel) return;
-    if (sel.segs.every(i => segVl[i] === v)) { aviso("O limite já é " + v + " km/h. Nada a alterar."); return; }
-    alteracoes = alteracoes.filter(a => !(a.tipo === "velocidade" && a.segs.every(i => sel.segs.includes(i))));
-    juntar({ tipo: "limite", segs: sel.segs.slice(), valor: v, rotulo: `${rotuloSel()} — limite ${v} km/h` });
-  }
-  function mudarVelocidade(v) {
-    if (!sel) return;
-    if (sel.segs.every(i => Math.round(segVel[i]) === v)) { aviso("A velocidade média já é " + v + " km/h."); return; }
-    juntar({ tipo: "velocidade", segs: sel.segs.slice(), valor: v, rotulo: `${rotuloSel()} — velocidade média ${v} km/h` });
+    const atualV = i => tipo === "limite" ? ov.vl[i] : tipo === "vias" ? ov.vias[i] : ov.capf[i];
+    if (sel.segs.every(i => Math.abs(atualV(i) - v) < 1e-6)) { aviso("Já está assim. Nada a alterar."); return; }
+    const txt = tipo === "limite" ? `limite ${v} km/h` : tipo === "vias" ? (v ? `${v} via${v > 1 ? "s" : ""} por sentido` : "vias pela largura")
+      : `capacidade a ${fmt(v * 100)}%`;
+    juntar({ tipo, segs: sel.segs.slice(), valor: v, rotulo: `${rotuloSel()} — ${txt}` });
   }
   function reporSelecao() {
     if (!sel) return;
@@ -772,9 +827,9 @@ window.FluxoTransito = (function () {
       if (!keep.length) return null;
       return { ...a, segs: keep.map(k => a.segs[k]), valores: a.valores ? keep.map(k => a.valores[k]) : undefined };
     }).filter(Boolean);
-    recalcular();
+    recalcular(false);
   }
-  function desfazer(id) { alteracoes = alteracoes.filter(a => a.id !== id); recalcular(); }
+  function desfazer(id) { alteracoes = alteracoes.filter(a => a.id !== id); recalcular(false); }
 
   // zona 30
   function iniciarDesenho() {
@@ -805,11 +860,10 @@ window.FluxoTransito = (function () {
     const poly = desenho.pts.map(p => merc(p[1], p[0]));
     const incluirN = $("fx-z30-n").checked, segs = [];
     for (let i = 0; i < NS; i++) {
-      const c = segCat[i];
-      if (c === "A" || (!incluirN && (c === "N" || c === "R"))) continue;
+      const c = S.c[i];
+      if (!S.k[i] || c === "A" || (!incluirN && (c === "N" || c === "R"))) continue;
       const g = segG[i], m = Math.floor(g.length / 4) * 2;
-      const mx = (g[m] + g[g.length - 2 - m]) / 2, my = (g[m + 1] + g[g.length - 1 - m]) / 2;
-      if (dentro(mx, my, poly)) segs.push(i);
+      if (dentro((g[m] + g[g.length - 2 - m]) / 2, (g[m + 1] + g[g.length - 1 - m]) / 2, poly)) segs.push(i);
     }
     const pts = desenho.pts.slice();
     cancelarDesenho();
@@ -818,48 +872,89 @@ window.FluxoTransito = (function () {
     juntar({ tipo: "zona30", segs, valor: 30, poligono: pts, rotulo: `Zona 30 n.º ${nZ} — ${fmt(segs.length)} troços` });
   }
 
-  // ------------------------------------------------------------------ cenário: painel, guardar, abrir
+  // ------------------------------------------------------------------ painéis de indicadores
+  function barraNiveis(km) {
+    const tot = km.reduce((a, b) => a + b, 0) || 1;
+    const seg = km.map((v, k) => v > 0 ? `<i style="width:${(v / tot * 100).toFixed(2)}%;background:${NIVEIS[k].cor}" title="${NIVEIS[k].nome}: ${fmt(v, 1)} km"></i>` : "").join("");
+    const leg = km.map((v, k) => `<span><span class="fx-pt" style="background:${NIVEIS[k].cor}"></span>${NIVEIS[k].nome} ${fmt(v, 1)} km</span>`).join("");
+    return `<div class="fx-barra">${seg}</div><div class="fx-barra-leg">${leg}</div>`;
+  }
+  function renderRede() {
+    if (!raiz || !atual) return;
+    const I = indicadores(rede, atual);
+    $("fx-rede-ind").innerHTML = barraNiveis(I.km) + `
+      <div class="fx-ind">
+        <div><span>Viagens de carro nesta hora</span><b>${fmt(Math.round(I.total / 100) * 100)}</b></div>
+        <div><span>Tempo médio de viagem</span><b>${fmt(I.tempo, 1)} min</b></div>
+        <div><span>Velocidade média na rede</span><b>${fmt(I.vel)} km/h</b></div>
+        <div><span>Tempo total ao volante</span><b>${fmt(I.vht)} h</b></div>
+        ${I.semCaminho > 0.5 ? `<div><span>Viagens sem caminho</span><b><em class="pior">${fmt(I.semCaminho)}</em></b></div>` : ""}
+      </div>
+      <div class="fx-dica">km por sentido de circulação. ${cenarioTxt()}</div>`;
+    $("fx-procura-txt").textContent = textoProcura(fatorProcura);
+  }
+  function cenarioTxt() { return alteracoes.length ? "Valores do cenário simulado." : "Situação atual (sem alterações)."; }
   function renderCenario() {
-    if (!raiz || fase !== "pronto") return;
+    if (!raiz || fase !== "pronto" || !atual) return;
     const tem = alteracoes.length > 0;
     $("fx-cen-vazio").hidden = tem; $("fx-cen-corpo").hidden = !tem; $("fx-guardar").disabled = !tem;
     if (!tem) return;
-    let mais = 0, menos = 0; const porNome = new Map();
-    for (let sl = 0; sl < NSL; sl++) {
-      const a = bcBase[sl], b = bcAtual[sl]; if (a + b <= 0) continue;
-      const d = difRel(sl); if (d > 0.35) mais++; else if (d < -0.35) menos++;
-      const ganho = (b - a) / bMax;
-      if (ganho > 0.002) { const i = sl >> 1, nm = segNome[i]; const r = porNome.get(nm); if (!r || ganho > r.g) porNome.set(nm, { g: ganho, i }); }
+    const A = indicadores(redeBase, base), B = indicadores(rede, atual);
+    const linha = (nome, a, b, un, d, menosEMelhor = true) => {
+      const dv = a ? (b - a) / a * 100 : 0, zero = Math.abs(dv) < 0.5;
+      const cls = zero ? "" : (dv > 0) === menosEMelhor ? "pior" : "melhor";
+      return `<tr><th>${nome}</th><td>${fmt(a, d)}${un}</td><td>${fmt(b, d)}${un}</td><td><em class="${cls}">${zero ? "igual" : (dv > 0 ? "+" : "−") + fmt(Math.abs(dv), 1) + "%"}</em></td></tr>`;
+    };
+    $("fx-comp").innerHTML = `<tr><th></th><td>Atual</td><td>Cenário</td><td></td></tr>` +
+      linha("Tempo médio de viagem", A.tempo, B.tempo, " min", 1) +
+      linha("Tempo total ao volante", A.vht, B.vht, " h", 0) +
+      linha("Velocidade média", A.vel, B.vel, " km/h", 0, false) +
+      linha("km com nível mau", A.km[2] + A.km[3], B.km[2] + B.km[3], "", 1) +
+      (B.semCaminho > 0.5 ? `<tr><th>Viagens sem caminho</th><td>${fmt(A.semCaminho)}</td><td><em class="pior">${fmt(B.semCaminho)}</em></td><td></td></tr>` : "");
+    // ruas com mais trânsito e ruas que passam a nível mau
+    const ganho = new Map(), pior = new Map();
+    for (let k = 0; k < NSL; k++) {
+      const i = k >> 1; if (!S.k[i] || !nomes[S.n[i]]) continue;
+      const d = difFluxo(k), nm = S.n[i];
+      if (d > 30) { const g = ganho.get(nm); if (!g || d > g.d) ganho.set(nm, { d, i }); }
+      if (rede.ativo[k]) {
+        const vcB = vcSl(k), vcA = redeBase.ativo[k] ? base.fluxo[k] / redeBase.cap[k] : 0;
+        if (vcB >= 0.85 && vcA < 0.85) { const p = pior.get(nm); if (!p || vcB > p.v) pior.set(nm, { v: vcB, i }); }
+      }
     }
-    const linhas = [];
-    if (indic && indic.compBase) {
-      const dv = (indic.compCen - indic.compBase) / indic.compBase * 100;
-      const zero = Math.abs(dv) < 0.05, cls = zero ? "" : dv > 0 ? "pior" : "melhor";
-      const txt = zero ? "igual" : (dv > 0 ? "+" : "−") + fmt(Math.abs(dv), 1) + "%";
-      linhas.push(`<div><span>Tempo médio de viagem</span><b>${fmt(indic.compBase / 60, 1)} → ${fmt(indic.compCen / 60, 1)} min <em class="${cls}">${txt}</em></b></div>`);
-    }
-    if (indic && indic.perdidos > 0)
-      linhas.push(`<div><span>Percursos que deixam de ser possíveis</span><b><em class="pior">${fmt(indic.perdidos / indic.pares * 100, 1)}%</em></b></div>`);
-    linhas.push(`<div><span>Troços com bastante mais carga</span><b><em class="mais">${fmt(mais)}</em></b></div>`);
-    linhas.push(`<div><span>Troços com bastante menos carga</span><b><em class="menos">${fmt(menos)}</em></b></div>`);
-    $("fx-ind").innerHTML = linhas.join("");
-    const top = [...porNome.entries()].filter(([nm]) => nomes[nm]).sort((x, y) => y[1].g - x[1].g).slice(0, 5);
-    $("fx-top-t").hidden = !top.length;
-    $("fx-top").innerHTML = top.map(([nm, r]) => `<li><button type="button" class="fx-link" data-i="${r.i}">${esc(nomes[nm])}</button></li>`).join("");
-    $("fx-top").querySelectorAll("button").forEach(b => b.addEventListener("click", () => irPara(+b.dataset.i)));
+    const lista = (m, f, el, tit) => {
+      const arr = [...m.entries()].sort((a, b) => f(b[1]) - f(a[1])).slice(0, 5);
+      $(tit).hidden = !arr.length;
+      $(el).innerHTML = arr.map(([nm, r]) => `<li><button type="button" class="fx-link" data-i="${r.i}">${esc(nomes[nm])}</button> <small>${el === "fx-top" ? "+" + fmt(Math.round(r.d / 10) * 10) + " v/h" : fmt(r.v * 100) + "% ocupada"}</small></li>`).join("");
+      $(el).querySelectorAll("button").forEach(b => b.addEventListener("click", () => irPara(+b.dataset.i)));
+    };
+    lista(ganho, r => r.d, "fx-top", "fx-top-t");
+    lista(pior, r => r.v, "fx-pior", "fx-pior-t");
     $("fx-alts").innerHTML = alteracoes.map(a => `<li><span>${esc(a.rotulo)}</span><button type="button" class="fx-x" data-id="${a.id}" aria-label="Desfazer: ${esc(a.rotulo)}" title="Desfazer">×</button></li>`).join("");
     $("fx-alts").querySelectorAll("button").forEach(b => b.addEventListener("click", () => desfazer(+b.dataset.id)));
   }
   function irPara(i) {
-    const b = segBox, a = map.unproject([b[4 * i], b[4 * i + 1]], 0), c = map.unproject([b[4 * i + 2], b[4 * i + 3]], 0);
+    const a = map.unproject([segBox[4 * i], segBox[4 * i + 1]], 0), c = map.unproject([segBox[4 * i + 2], segBox[4 * i + 3]], 0);
     map.fitBounds(L.latLngBounds(a, c), { maxZoom: 16, padding: [80, 80] });
     selecionar(i, "rua");
   }
+  function metodo() {
+    const P = D.parametros, c = D.contagem;
+    const lista = o => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(" · ");
+    $("fx-metodo").innerHTML = `
+      <p><b>Procura.</b> ${fmt(c.zonas)} zonas de ~600 m com os habitantes dos Censos 2021 e empregos estimados pela área de comércio, serviços e indústria do edificado, mais ${fmt(c.portas)} portas de entrada do concelho (A28, A7, estradas nacionais e municipais). Cada habitante faz ${fmt(P.viagens_auto_por_habitante_ponta, 3)} viagens de carro na ponta da manhã (IMOB 2017 da AMP: 78,9% da população móvel, 2,72 deslocações por pessoa, 67,6% de automóvel; 75% como condutor; 10% na hora de ponta); ${fmt(P.fracao_interna * 100)}% ficam no concelho. Os destinos seguem um modelo gravítico (atração pelos empregos e serviços, ${fmt(P.beta_gravitico_por_min, 2)} por minuto). A tarde usa a mesma matriz ao contrário; fora de ponta, 60% nos dois sentidos.</p>
+      <p><b>Oferta.</b> Capacidade por via (veículos/hora): ${lista(P.cap_via)} (A autoestrada, N nacional, R ramal, M municipal, L arruamento, O rua local). Vias por sentido pela largura da faixa; vias estreitas, de dois sentidos sem espaço para se cruzarem, calçada e terra perdem capacidade e velocidade. Velocidade sem trânsito: a típica do tipo de via, até 90% do limite. ${fmt(P.atraso_cruzamento_s)} s em cada cruzamento.</p>
+      <p><b>Afetação.</b> Equilíbrio de utilizador (cada condutor escolhe o caminho mais rápido) pelo algoritmo de Frank-Wolfe, com curvas BPR (t = t0 × (1 + α (v/c)^β)). Uma alteração muda caminhos, não destinos nem a hora da viagem.</p>
+      <p><b>Nível de serviço.</b> Pela ocupação (fluxo ÷ capacidade): bom abaixo de 60%, médio até 85%, mau acima.</p>
+      <p><b>Peões.</b> Largura entre fachadas medida na implantação do edificado, de 12 em 12 m, para cada lado da rua. O espaço lateral é a distância à fachada menos meia faixa de rodagem. O mínimo é o corredor livre de 1,20 m (1,50 m junto a estradas principais) do DL 163/2006, mais ${fmt(P.passeio_margem_m, 1)} m de lancil e mobiliário. A inclinação vem do modelo digital do terreno LiDAR (${fmt(c.com_inclinacao)} troços).</p>
+      <p><b>Limites.</b> Não está calibrado com contagens: os valores absolutos são estimativas, as comparações entre cenários são o mais fiável. ${fmt(c.largura_estimada)} troços não têm largura medida (usa-se uma largura típica). A implantação do edificado é de 2014. Os semáforos e as prioridades nos cruzamentos não estão modelados um a um. Quando houver contagens (Telraam, IMT) ou velocidades em tempo real (TomTom), entram na calibração.</p>`;
+  }
+
+  // ------------------------------------------------------------------ guardar e abrir
   function guardarCenario() {
     const dados = {
-      formato: "fluxo-transito-cenario", versao: 1, rede: D.gerado, criado: new Date().toISOString(),
-      alteracoes: alteracoes.map(a => ({ tipo: a.tipo, rotulo: a.rotulo, chaves: a.segs.map(i => chaves[i]),
-        valores: a.valores, valor: a.valor, poligono: a.poligono })),
+      formato: "fluxo-transito-cenario", versao: 2, rede: D.gerado, criado: new Date().toISOString(), periodo, procura: fatorProcura,
+      alteracoes: alteracoes.map(a => ({ tipo: a.tipo, rotulo: a.rotulo, chaves: a.segs.map(i => chaves[i]), valores: a.valores, valor: a.valor, poligono: a.poligono })),
     };
     const blob = new Blob([JSON.stringify(dados, null, 1)], { type: "application/json" });
     const url = URL.createObjectURL(blob), el = document.createElement("a");
@@ -875,61 +970,80 @@ window.FluxoTransito = (function () {
       const J = JSON.parse(txt);
       if (!J || J.formato !== "fluxo-transito-cenario" || !Array.isArray(J.alteracoes)) throw new Error("formato");
       const idx = new Map(chaves.map((k, i) => [k, i]));
-      const TIPOS = ["sentido", "limite", "velocidade", "zona30"];
-      let falta = 0; const novas = [];
+      const TIPOS = ["sentido", "limite", "vias", "capacidade", "zona30"];
+      let falta = 0, ignoradas = 0; const novas = [];
       for (const a of J.alteracoes) {
-        if (!TIPOS.includes(a.tipo) || !Array.isArray(a.chaves)) continue;
+        if (!TIPOS.includes(a.tipo) || !Array.isArray(a.chaves)) { ignoradas++; continue; }
         const segs = [], valores = [];
         a.chaves.forEach((k, j) => {
           const i = idx.get(String(k));
-          if (i === undefined) { falta++; return; }
+          if (i === undefined || !S.k[i]) { falta++; return; }
           segs.push(i);
           if (a.tipo === "sentido") valores.push(Math.max(0, Math.min(3, Math.round(+a.valores[j] || 0))));
         });
         if (!segs.length) continue;
-        const valor = Math.max(5, Math.min(130, Math.round(+a.valor || 50)));
+        let valor;
+        if (a.tipo === "limite" || a.tipo === "zona30") valor = Math.max(5, Math.min(130, Math.round(+a.valor || 50)));
+        else if (a.tipo === "vias") valor = Math.max(0, Math.min(2, Math.round(+a.valor || 0)));
+        else if (a.tipo === "capacidade") valor = Math.max(0.1, Math.min(1, +a.valor || 1));
         const poligono = Array.isArray(a.poligono) ? a.poligono.filter(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])).map(p => [+p[0], +p[1]]) : undefined;
-        novas.push({ id: ++seqAlt, tipo: a.tipo, segs, valores: a.tipo === "sentido" ? valores : undefined,
-          valor: a.tipo === "sentido" ? undefined : valor, poligono, rotulo: String(a.rotulo || a.tipo).slice(0, 140) });
+        novas.push({ id: ++seqAlt, tipo: a.tipo, segs, valores: a.tipo === "sentido" ? valores : undefined, valor, poligono, rotulo: String(a.rotulo || a.tipo).slice(0, 140) });
       }
       alteracoes = novas;
-      recalcular();
-      setTimeout(() => falta ? estado(`Cenário aberto. ${fmt(falta)} troços já não existem na rede atual e foram ignorados.`) : aviso("Cenário aberto."), 400);
+      if (J.periodo && PERIODOS[J.periodo]) { periodo = J.periodo; raiz.querySelectorAll("#fx-periodo button").forEach(b => b.setAttribute("aria-pressed", b.dataset.p === periodo)); }
+      if (J.procura >= 0.5 && J.procura <= 1.5) { fatorProcura = +J.procura; $("fx-procura").value = Math.round(fatorProcura * 100); }
+      recalcular(true).then(() => {
+        const notas = [];
+        if (falta) notas.push(`${fmt(falta)} troços já não existem na rede atual`);
+        if (ignoradas) notas.push(`${fmt(ignoradas)} alterações de um formato antigo`);
+        if (notas.length) estado(`Cenário aberto. Ignorado: ${notas.join("; ")}.`); else aviso("Cenário aberto.");
+      });
     }).catch(() => estado("Não foi possível abrir este ficheiro. Escolhe um cenário guardado nesta página.", true));
   }
 
   // ------------------------------------------------------------------ cor e legenda
-  function definirModo(m) {
+  function definirModo(m, silencioso) {
     modo = m;
     raiz.querySelectorAll("#fx-modo button").forEach(b => b.setAttribute("aria-pressed", b.dataset.m === m));
     legenda(); desenharRede(); limparParticulas();
+    if (!silencioso && sel) renderSelecao();
+  }
+  function gradiente(R, max) {
+    return R.map(([v, c]) => `${c} ${(Math.min(v, max) / max * 100).toFixed(1)}%`).join(",");
   }
   function legenda() {
     const el = $("fx-legenda"); if (!el) return;
-    if (modo === "sentido") {
+    if (modo === "nivel") {
+      el.innerHTML = NIVEIS.map(n => `<div class="fx-chave"><i style="background:${n.cor}"></i><b>${n.nome}</b>&nbsp;— ${n.txt}</div>`).join("") +
+        `<div class="fx-dica">Ocupação = fluxo ÷ capacidade. Linhas mais grossas = mais trânsito.</div>`;
+    } else if (modo === "fluxo") {
+      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${gradiente(RAMPA_FLUXO, 1800)})"></div>
+        <div class="fx-rampa-t"><span>0</span><span>600</span><span>1200</span><span>1800 veíc./h</span></div>
+        <div class="fx-dica">Veículos por hora em cada sentido.</div>`;
+    } else if (modo === "velocidade") {
+      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${gradiente(RAMPA_VEL, 100)})"></div>
+        <div class="fx-rampa-t"><span>5</span><span>30</span><span>50</span><span>100 km/h</span></div>
+        <div class="fx-dica">Velocidade a circular, já com o trânsito desta hora.</div>`;
+    } else if (modo === "sentido") {
       el.innerHTML = `<div class="fx-chave"><i style="background:${COR_UNICO}"></i>Sentido único</div>
         <div class="fx-chave"><i style="background:${COR_DUPLO}"></i>Duplo sentido (circula pela direita)</div>
         <div class="fx-chave"><i class="tr"></i>Fechada ao trânsito (simulação)</div>`;
-    } else if (modo === "dif") {
-      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,#3b82f6,#93c5fd,#6b7280,#facc15,#fb923c,#ff2d55)"></div>
-        <div class="fx-rampa-t"><span>menos tráfego</span><span>igual</span><span>mais tráfego</span></div>
-        <div class="fx-dica">Comparação com a situação atual. Tracejado lilás: o que alteraste.</div>`;
-    } else if (modo === "carga") {
-      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${RAMPA_CARGA.join(",")})"></div>
-        <div class="fx-rampa-t"><span>pouco usada</span><span>eixo principal</span></div>
-        <div class="fx-dica">Por onde passam os percursos mais rápidos da rede. Não é contagem de carros.</div>`;
+    } else if (modo === "peoes") {
+      const km = new Array(PED_COR.length).fill(0);
+      if (S) for (let i = 0; i < NS; i++) km[S.pd[i]] += comp[i] / 1000;
+      const ordem = [4, 5, 6, 7, 1, 3, 2, 0];
+      el.innerHTML = ordem.map(k => `<div class="fx-chave"><i style="background:${PED_COR[k]}"></i>${D ? D.pedonal_classes[k] : ""}${S ? ` <small>· ${fmt(km[k], 0)} km</small>` : ""}</div>`).join("") +
+        `<div class="fx-dica">Espaço entre a faixa de rodagem e as fachadas, do lado mais apertado. Estimativa geométrica: confirmar no local.</div>`;
     } else {
-      const stops = [];
-      for (let v = 0; v <= VEL_MAX_BIN; v += 10) stops.push(`${corVel(v)} ${(v / VEL_MAX_BIN * 100).toFixed(1)}%`);
-      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,${stops.join(",")})"></div>
-        <div class="fx-rampa-t"><span>10</span><span>30</span><span>50</span><span>70</span><span>90</span><span>110 km/h</span></div>
-        <div class="fx-dica">Velocidade média estimada por troço (ver "Como isto é calculado").</div>`;
+      el.innerHTML = `<div class="fx-rampa" style="background:linear-gradient(90deg,#1d4ed8,#3b82f6,#93c5fd,#6b7280,#f59e0b,#ef4444,#c026d3)"></div>
+        <div class="fx-rampa-t"><span>−300 v/h</span><span>igual</span><span>+300 v/h</span></div>
+        <div class="fx-dica">Diferença de veículos por hora face à situação atual. Tracejado lilás: o que alteraste.</div>`;
     }
   }
 
-  // ------------------------------------------------------------------ eventos do mapa e teclado
+  // ------------------------------------------------------------------ eventos
   function aposMover() {
-    if (!ativo || fase !== "pronto") return;
+    if (!ativo || fase !== "pronto" || !atual) return;
     atualizarVista(); construirTabela(); desenharRede(); desenharSelecao();
     for (let p = 0; p < MAX_PART; p++) nascer(p);
     limparParticulas();
